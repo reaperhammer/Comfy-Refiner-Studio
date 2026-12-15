@@ -78,3 +78,10 @@ python -m unittest discover -s tests -v
 | **Eq 5** Hybrid FTS5 BM25 + Nomic Vector RRF, Version Decay & MMR | `retrieve_exemplars_and_fixes()` | `iterations_fts` (`FTS5`), `iterations.embedding_blob`, `iterations.retrieval_audit_json` | `#retrieved-recipes-drawer` |
 | **Eq 6** Precision-Weighted LoRA Shrinkage & Concave Burn Guard | `compute_lora_posteriors()` | `lora_posteriors`: `prior_w`, `learned_w`, `spread_s2`, `c_total`, `k_conf`, `k_outer`, `burn_peak_w` | `#lora-catalog-drawer`, `#chart-outer-lr` |
 | **Eq 7** Stratified UCB & Disjoint $2\times 2$ Clash Matrix $\Psi$ | `compute_ucb_and_synergy_matrix()` | `lora_pair_stats`: `pair_runs`, `psi_raw`, `psi_shrunk`, `psi_se`, `clash_status` | `#lora-leaderboard`, `#synergy-clash-matrix` |
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
+
