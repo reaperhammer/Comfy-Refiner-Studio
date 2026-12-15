@@ -1,0 +1,8 @@
+.env
+lora_cache.json
+my_lora_notes.json
+*/references/my-loras.md
+__pycache__/
+*.pyc
+refiner_data/
+

@@ -1,0 +1,1123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Refiner Studio — T2I Self-Improving Feedback Loop</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script defer src="/static/vendor/katex/katex.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>Refiner Studio</h1>
+        <span class="subtitle">Krea 2 Turbo · Wave VRAM Ping-Pong · Eq 1–7 Optimizer</span>
+      </div>
+    </div>
+
+    <nav class="tab-nav" role="tablist">
+      <button class="tab-btn active" data-tab="studio">1. Studio &amp; Campaigns</button>
+      <button class="tab-btn" data-tab="review">2. Batch Review &amp; Culling <span id="review-badge" class="pill-count">0</span></button>
+      <button class="tab-btn" data-tab="telemetry">3. Learning Curves &amp; LoRA Intel</button>
+      <button class="tab-btn" data-tab="policy">4. Policy Sliders &amp; Formula Audit</button>
+      <button class="tab-btn" data-tab="rawio">5. Raw SLM I/O &amp; Logs <span id="llm-calls-badge" class="pill-count">0</span></button>
+    </nav>
+
+    <div class="health-bar">
+      <span id="pill-gpu" class="status-pill">GPU: --</span>
+      <span id="pill-comfy" class="status-pill offline">ComfyUI :8188</span>
+      <span id="pill-llama" class="status-pill">llama.cpp Ready</span>
+      <button id="btn-open-profiles" class="btn-primary btn-sm" title="Load, save, and validate dependency paths & settings profiles">&#9881; Load / Save Settings (<strong id="active-profile-label">default</strong>)</button>
+      <button id="btn-open-learn" class="btn-accent btn-sm" title="Teach the Krea 2 skill from human preferences (safe SLM diff)">Learn Skill</button>
+      <button id="btn-open-training-modal" class="btn-ghost btn-sm" title="Training-only archive import: analyze historical ComfyUI PNGs (0 renders) and mine Good vs Bad trends">Train Import</button>
+      <button id="btn-inspect-png" class="btn-ghost btn-sm" title="Drop any Refiner Studio PNG to read embedded prompt, LoRAs & scores">Inspect PNG</button>
+      <button id="btn-free-vram" class="btn-ghost btn-sm" title="Stop llama-server & unload ComfyUI VRAM">Free VRAM</button>
+      <a href="/guide" target="_blank" class="btn-ghost btn-sm" style="text-decoration:none" title="Open Human Walkthrough & Visual Guide">Guide</a>
+    </div>
+  </header>
+
+  <div id="live-banner" class="live-banner hidden">
+    <div class="live-left">
+      <span class="live-dot"></span>
+      <strong id="live-campaign-badge">Campaign --</strong>
+      <span id="live-process-pill" class="live-process-pill">Idle</span>
+    </div>
+    <div class="live-mid">
+      <span id="live-counters" class="live-counters">Wave -- · Img -- · Elapsed -- · ETA --</span>
+      <div class="progress-track"><div id="live-progress-fill" class="progress-fill"></div></div>
+    </div>
+    <div class="live-right">
+      <button id="btn-live-raw-io" type="button" class="btn-ghost btn-xs" title="Open Tab 5 Raw SLM I/O & Logs">Raw I/O</button>
+      <button id="btn-toggle-activity-log" type="button" class="btn-ghost btn-xs">Activity Log (0)</button>
+      <button id="btn-live-stop" type="button" class="btn-danger btn-xs" title="Immediately stop active campaign and release VRAM">Stop Run</button>
+    </div>
+  </div>
+  <div id="live-activity-log" class="activity-drawer hidden">
+    <div class="activity-head">
+      <span>Live Execution Event Stream</span>
+      <div class="btn-row">
+        <span id="live-eta-breakdown" class="subtitle"></span>
+        <button id="btn-close-activity-log" type="button" class="btn-ghost btn-xs">Close</button>
+      </div>
+    </div>
+    <div id="live-activity-items" class="activity-items"></div>
+  </div>
+
+  <main class="workspace">
+    <!-- TAB 1: STUDIO & CAMPAIGNS -->
+    <section id="tab-studio" class="tab-panel active">
+      <div class="studio-grid" id="studio-grid">
+        <!-- Left column: Brief-first campaign composer, collapsible Models/Runtime & campaigns -->
+        <aside class="panel stack">
+          <div class="panel-head">
+            <h2>Launch Refinement Run</h2>
+            <div class="btn-row">
+              <div class="segmented" id="mode-switch">
+                <button type="button" class="seg-btn active" data-mode="batch_wave">Batch</button>
+                <button type="button" class="seg-btn" data-mode="interactive">Live B=1</button>
+              </div>
+              <button id="btn-toggle-loras" type="button" class="btn-ghost btn-xs" title="Hide or show the right-hand Live LoRA Catalog to give the Brief panel more space">Hide LoRAs</button>
+            </div>
+          </div>
+
+          <!-- Section 11: Staged Run Mode Presets (Single Test -> Quick -> Standard -> Long) -->
+          <div class="run-presets-box" id="run-presets-box">
+            <div class="run-presets-head">
+              <span class="quick-profile-title">Run Stage Presets</span>
+              <button id="btn-save-run-preset" type="button" class="btn-ghost btn-xs" title="Save current mode, wave size, waves & critic settings into active profile">+ Save Preset</button>
+            </div>
+            <div id="run-presets-pills" class="preset-pill-row"></div>
+            <div id="run-preset-desc" class="subtitle">Pick a stage: Single Test (1) → Quick Test (4) → Standard (10) → Long Run (25)</div>
+          </div>
+
+          <form id="campaign-form" class="form-stack">
+            <label>
+              <span>Campaign Title</span>
+              <input id="inp-title" type="text" value="Krea 2 Refinement Run" required />
+            </label>
+
+            <div class="brief-composer-box" id="brief-composer-box">
+              <div class="panel-head" style="margin-bottom:4px">
+                <span class="quick-profile-title">Scene Brief &amp; Field Importance</span>
+                <div class="segmented" id="brief-mode-switch">
+                  <button type="button" class="seg-btn active" data-bmode="structured">Structured Fields</button>
+                  <button type="button" class="seg-btn" data-bmode="text">Quick Text</button>
+                </div>
+              </div>
+
+              <div id="brief-structured-wrap" class="structured-brief-wrap">
+                <div class="structured-brief-toolbar">
+                  <span class="subtitle">Fill all 9 fields &amp; set importance (<strong>9–10 = LOCK</strong>, 5–8 = High, 1–4 = Flex).</span>
+                  <div class="btn-row">
+                    <button id="btn-fields-from-frame" type="button" class="btn-ghost btn-xs" title="Copy the 9 sections from the currently selected frame">From Frame</button>
+                    <button id="btn-fields-fill-auto" type="button" class="btn-ghost btn-xs" title="Fill any empty fields with 'auto (planner decides)' at Flex importance (i=2)">Blanks &rarr; Auto</button>
+                    <button id="btn-fields-clear" type="button" class="btn-ghost btn-xs" title="Clear all field texts">Clear</button>
+                  </div>
+                </div>
+                <div id="structured-brief-fields" class="structured-brief-fields"></div>
+              </div>
+
+              <div id="brief-quick-text-wrap" class="hidden">
+                <div class="panel-head" style="margin-bottom:2px">
+                  <span class="subtitle">One brief per line for multi-brief batch waves</span>
+                  <button id="btn-expand-brief" type="button" class="btn-ghost btn-xs" title="Toggle taller brief composer">Expand</button>
+                </div>
+                <textarea id="inp-briefs" rows="6" placeholder="Describe your target scene, pose, framing, lighting, and action..."></textarea>
+              </div>
+            </div>
+
+            <div class="row-2">
+              <label>
+                <span>Brief Domain (Eq 7)</span>
+                <select id="sel-domain">
+                  <option value="general">general</option>
+                  <option value="adult_explicit">adult_explicit</option>
+                  <option value="portrait">portrait</option>
+                  <option value="style">style</option>
+                </select>
+              </label>
+              <label>
+                <span>VRAM Mode (16 GB + 128 GB RAM)</span>
+                <select id="sel-vram-mode">
+                  <option value="ram_warm_ping_pong">RAM-Warm Ping-Pong (Fastest)</option>
+                  <option value="wave_ping_pong">Wave Ping-Pong (Strict Free)</option>
+                  <option value="comfy_free_only">Comfy Free Only</option>
+                  <option value="co_resident">Co-Resident</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="row-3" id="batch-dims-row">
+              <label>
+                <span>Wave Size (B)</span>
+                <input id="inp-wave-size" type="number" min="1" max="50" value="5" />
+              </label>
+              <label>
+                <span>Max Waves</span>
+                <input id="inp-max-waves" type="number" min="1" max="20" value="2" />
+              </label>
+              <label>
+                <span>Target Images</span>
+                <input id="inp-target-images" type="number" min="1" max="250" value="10" />
+              </label>
+            </div>
+
+            <label class="inline-check" title="Skip loading the Phase C Vision Critic — fastest turnaround for single-image prompt/LoRA sanity tests">
+              <input id="chk-skip-critic" type="checkbox" />
+              <span>Skip Phase C Vision Critic (fast prompt test)</span>
+            </label>
+
+            <div class="pin-summary">
+              <span>Pinned LoRAs: <strong id="pinned-count">0</strong></span>
+              <span>Banned LoRAs: <strong id="banned-count">0</strong></span>
+              <button id="btn-open-loras-inline" type="button" class="btn-ghost btn-xs">LoRA Drawer</button>
+            </div>
+
+            <div class="btn-row">
+              <button type="submit" class="btn-primary">Start Campaign</button>
+            </div>
+
+            <!-- Section 12 & 14: Collapsible Models, Profile & SLM Mutation Guardrails -->
+            <details id="advanced-runtime-drawer" class="subcard">
+              <summary class="drawer-summary">
+                <span>Models, Profile &amp; SLM Guardrails</span>
+                <span id="advanced-runtime-summary" class="subtitle" style="font-family:var(--mono)">default · Qwen4</span>
+              </summary>
+              <div class="form-stack" style="margin-top:8px">
+                <div id="quick-profile-bar" class="quick-profile-bar" style="padding:0">
+                  <div class="panel-head">
+                    <h4>Settings Profile</h4>
+                    <button id="btn-quick-edit-profile" type="button" class="btn-ghost btn-xs">Edit / Save…</button>
+                  </div>
+                  <div class="quick-profile-row">
+                    <select id="sel-quick-profile" title="Choose a saved settings profile"></select>
+                    <button id="btn-quick-load-profile" type="button" class="btn-accent btn-xs">Load Settings</button>
+                  </div>
+                </div>
+
+                <label>
+                  <span>Checkpoint (Tier 3 Locked)</span>
+                  <select id="sel-checkpoint"></select>
+                </label>
+
+                <div class="row-2">
+                  <label>
+                    <span>Text Planner (Phase A GGUF)</span>
+                    <select id="sel-planner-model"></select>
+                  </label>
+                  <label>
+                    <span>Vision Critic (Phase C +mmproj)</span>
+                    <select id="sel-vlm-model"></select>
+                  </label>
+                </div>
+
+                <div class="guardrail-box">
+                  <span class="quick-profile-title">SLM Self-Improvement Guardrails (Phase C)</span>
+                  <label class="inline-check compact" title="Keep Krea 2 Turbo locked at 8 steps / euler / simple unless explicitly unlocked">
+                    <input id="chk-mut-lock-sampler" type="checkbox" checked />
+                    <span>Lock Steps / Sampler / Scheduler (Krea 2 Turbo)</span>
+                  </label>
+                  <label class="inline-check compact" title="Clamp per-wave LoRA weight changes by Eq 4 eta_inner and prevent wholesale LoRA swaps when seed-locked">
+                    <input id="chk-mut-bound-loras" type="checkbox" checked />
+                    <span>Enforce Bounded LoRA Deltas (&eta;<sub>inner</sub>) &amp; Seed-Lock Stability</span>
+                  </label>
+                  <label class="inline-check compact" title="When seed-locked, instruct & cap prompt edits to at most 3 targeted sections instead of rewriting all 9">
+                    <input id="chk-mut-surgical-prompt" type="checkbox" checked />
+                    <span>Surgical Prompt Edits Only When Seed-Locked (&le;3 sections)</span>
+                  </label>
+                </div>
+              </div>
+            </details>
+          </form>
+
+          <details open id="all-campaigns-drawer" class="subcard">
+            <summary class="drawer-summary">
+              <span>All Campaigns</span>
+              <span class="btn-row">
+                <button id="btn-new-campaign" type="button" class="btn-ghost btn-xs" title="Reset form to launch a fresh campaign">+ New</button>
+                <button id="btn-refresh-campaigns" type="button" class="btn-ghost btn-xs">Refresh</button>
+              </span>
+            </summary>
+            <div class="camp-mgr-bar" id="camp-mgr-bar">
+              <div class="filter-pills compact-pills" id="camp-status-filters">
+                <button type="button" class="filter-pill active" data-cfilter="all">All</button>
+                <button type="button" class="filter-pill" data-cfilter="completed">Completed</button>
+                <button type="button" class="filter-pill" data-cfilter="failed">Error/Cancelled</button>
+                <button type="button" class="filter-pill" data-cfilter="empty">0 Imgs</button>
+              </div>
+              <div class="btn-row camp-mgr-actions">
+                <label class="inline-check compact"><input id="chk-camp-select-all" type="checkbox" /><span>Select visible</span></label>
+                <button id="btn-camp-bulk-delete" type="button" class="btn-danger btn-xs" disabled>Delete (0)</button>
+                <button id="btn-camp-prune" type="button" class="btn-ghost btn-xs" title="Delete empty (0 imgs) and failed campaigns safely">Prune Empty / Failed</button>
+              </div>
+            </div>
+            <div id="campaign-list" class="campaign-list" style="margin-top:8px"></div>
+          </details>
+        </aside>
+
+        <!-- Center column: Campaign Switcher, A/B Wipe Comparer, Filmstrip, Rubric & Raw Inspector -->
+        <section class="panel stack">
+          <div class="campaign-switcher-bar">
+            <label class="switcher-label">
+              <span>Active Campaign</span>
+              <select id="sel-active-campaign"></select>
+            </label>
+            <div class="btn-row">
+              <button id="btn-new-campaign-top" type="button" class="btn-ghost btn-xs">+ New Campaign</button>
+              <button id="btn-fork-campaign" type="button" class="btn-ghost btn-xs" title="Clone settings & brief into a new independent campaign">Fork Campaign</button>
+              <button id="btn-fork-iter" type="button" class="btn-ghost btn-xs" title="Branch a new campaign starting from the selected frame">Fork Frame</button>
+            </div>
+          </div>
+
+          <div class="panel-head">
+            <div class="head-badges">
+              <h2 id="active-campaign-title">Frame Inspector &amp; A/B Comparer</h2>
+              <span id="frame-score-badge" class="score-pill">Q --</span>
+              <span id="frame-adh-badge" class="split-pill adh" title="Prompt Fit sub-score (subj, comp, pose, act)">Fit --</span>
+              <span id="frame-aes-badge" class="split-pill aes" title="Aesthetic &amp; Craft sub-score (tech, style, appeal)">Aesthetic --</span>
+              <span id="veto-pill" class="veto-pill">Veto --</span>
+              <span id="lineage-badge" class="lineage-pill">Lineage --</span>
+            </div>
+            <div class="btn-row">
+              <button id="btn-toggle-ab-slider" type="button" class="btn-ghost btn-xs" aria-pressed="false" title="Toggle Parent/Anchor A/B comparison slider overlay (off by default)">A/B Slider: Off</button>
+              <button id="btn-campaign-pause" type="button" class="btn-ghost btn-xs">Pause</button>
+              <button id="btn-campaign-resume" type="button" class="btn-ghost btn-xs">Resume</button>
+              <button id="btn-campaign-stop" type="button" class="btn-danger btn-xs" title="Stop campaign & free GPU VRAM">Stop</button>
+              <button id="btn-campaign-trends" type="button" class="btn-ghost btn-xs" title="Mine Good vs Bad LoRA & prompt trends across this campaign">Trends</button>
+              <button id="btn-frame-learn" type="button" class="btn-ghost btn-xs" title="Teach Krea 2 skill from this frame">Learn</button>
+              <button id="btn-promote-winner" type="button" class="btn-accent btn-xs">Promote Winner</button>
+            </div>
+          </div>
+
+          <div id="campaign-summary-bar" class="campaign-summary-bar hidden"></div>
+
+          <!-- Section 11: 1-Click Phase Escalation (Single Test -> Quick -> Standard -> Long) -->
+          <div id="campaign-promote-bar" class="promote-bar hidden">
+            <span class="promote-label">Escalate Phase:</span>
+            <button id="btn-promote-next" type="button" class="btn-accent btn-xs">Escalate &rarr; Quick Test (4)</button>
+            <select id="sel-promote-target" class="promote-select" title="Choose target run preset"></select>
+            <button id="btn-promote-custom" type="button" class="btn-ghost btn-xs">Promote</button>
+            <label class="inline-check compact"><input id="chk-promote-lock-seed" type="checkbox" /><span>Lock Seed</span></label>
+            <label class="inline-check compact"><input id="chk-promote-pin-loras" type="checkbox" checked /><span>Pin Frame LoRAs</span></label>
+          </div>
+
+          <!-- Section 15: Good vs Bad Trend Miner & Send to Learn Skill -->
+          <div id="trends-card" class="subcard hidden">
+            <div class="panel-head">
+              <div class="head-badges">
+                <h4>Campaign Good vs Bad Trends</h4>
+                <span id="trends-summary-pill" class="score-pill">--</span>
+              </div>
+              <div class="btn-row">
+                <button id="btn-trends-to-learn" type="button" class="btn-accent btn-xs">Send Trends to Learn Skill</button>
+                <button id="btn-close-trends" type="button" class="btn-ghost btn-xs">Hide</button>
+              </div>
+            </div>
+            <div id="trends-body" class="mutation-diff-body" style="margin-top:6px"></div>
+          </div>
+
+          <!-- Section 9: Visual Job Queue, Pipeline Stepper & Per-Job ETA -->
+          <div id="job-board-card" class="subcard job-board-card hidden">
+            <div class="panel-head">
+              <div class="head-badges">
+                <h4>Job Queue &amp; Pipeline Progress</h4>
+                <span id="job-board-summary" class="score-pill">--</span>
+              </div>
+              <button id="btn-toggle-job-table" type="button" class="btn-ghost btn-xs">Hide Jobs</button>
+            </div>
+            <div id="job-stage-stepper" class="stage-stepper"></div>
+            <div id="job-queue-wrap" class="table-wrap job-queue-wrap">
+              <table id="job-queue-table">
+                <thead>
+                  <tr><th>#</th><th>Wave</th><th>Phase</th><th>Job / Target</th><th>Status</th><th>Dur</th><th>ETA</th><th>Links</th></tr>
+                </thead>
+                <tbody id="job-queue-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="ab-comparer" id="ab-comparer">
+            <div class="ab-empty" id="ab-empty">Select a campaign iteration below or launch a new wave run to inspect renders &amp; compare against parent/anchor frames.</div>
+            <img id="ab-img-after" class="ab-img hidden" alt="Current frame" />
+            <div id="ab-before-wrap" class="ab-before-wrap hidden">
+              <img id="ab-img-before" class="ab-img" alt="Parent / Anchor frame" />
+            </div>
+            <input id="ab-slider" type="range" min="0" max="100" value="50" class="ab-slider hidden" />
+            <div id="ab-labels" class="ab-labels hidden">
+              <span class="ab-tag">Parent / Anchor</span>
+              <span class="ab-tag">Current Frame</span>
+            </div>
+          </div>
+
+          <div id="lineage-filmstrip" class="filmstrip"></div>
+
+          <div class="inspector-split">
+            <div class="subcard">
+              <h4>7-Axis Split Rubric (Prompt Fit vs Aesthetic)</h4>
+              <div id="rubric-bars" class="rubric-bars"></div>
+              <p id="inspector-critique" class="critique-text"></p>
+            </div>
+            <div class="subcard">
+              <h4>Active Prompt &amp; LoRAs</h4>
+              <div id="inspector-loras" class="chip-wrap"></div>
+              <pre id="inspector-prompt" class="prompt-pre"></pre>
+            </div>
+          </div>
+
+          <!-- Section 14: Visible Parent -> Current SLM Mutation Diff -->
+          <div id="mutation-diff-card" class="subcard mutation-diff-card hidden">
+            <div class="panel-head">
+              <h4>SLM Mutation Diff (Parent &rarr; Current)</h4>
+              <span id="mutation-diff-badges" class="chip-wrap"></span>
+            </div>
+            <div id="mutation-diff-body" class="mutation-diff-body"></div>
+          </div>
+
+          <details id="retrieved-recipes-drawer" class="subcard">
+            <summary>Retrieved Historical Recipes, Fix Pairs &amp; Warnings (Eq 5)</summary>
+            <pre id="retrieved-recipes-json" class="mono-pre"></pre>
+          </details>
+
+          <details id="raw-inspector-drawer" class="subcard">
+            <summary>Raw Outputs &amp; Krea 2 Prompt-Skill Inspector (llama.cpp · ComfyUI · Warnings)</summary>
+            <div class="raw-tabs" id="raw-inspector-tabs">
+              <button type="button" class="raw-tab-btn active" data-raw-tab="skill">Krea 2 Prompt Skill</button>
+              <button type="button" class="raw-tab-btn" data-raw-tab="phase_a">Phase A Raw (llama.cpp)</button>
+              <button type="button" class="raw-tab-btn" data-raw-tab="phase_b">Phase B ComfyUI &amp; Patcher</button>
+              <button type="button" class="raw-tab-btn" data-raw-tab="phase_c">Phase C Critic Raw</button>
+              <button type="button" class="raw-tab-btn" data-raw-tab="live_wave">Live Wave Traces</button>
+            </div>
+            <div id="raw-inspector-body" class="raw-inspector-body">
+              <div class="subtitle">Expand to inspect exact Krea 2 skill injection, unprocessed llama.cpp reasoning/JSON, and ComfyUI workflow payloads.</div>
+            </div>
+          </details>
+
+          <div class="nudge-bar">
+            <input id="inp-nudge" type="text" placeholder="Optional steering / extension note (or leave blank to just extend more waves/variants)..." />
+            <label id="lbl-steer-lock-seed" class="inline-check compact" title="Keep the selected frame's seed on Variant 1 for surgical tweaks; uncheck to reroll pose/composition">
+              <input id="chk-steer-lock-seed" type="checkbox" checked />
+              <span>Lock Seed</span>
+            </label>
+            <label id="lbl-steer-variants" class="pivot-num" title="Parallel variants per wave to append in-place">
+              <span>Variants</span>
+              <input id="inp-steer-variants" type="number" min="1" max="10" value="1" />
+            </label>
+            <label id="lbl-steer-waves" class="pivot-num" title="Additional waves to run in-place inside this campaign">
+              <span>Waves</span>
+              <input id="inp-steer-waves" type="number" min="1" max="20" value="1" />
+            </label>
+            <button id="btn-send-nudge" type="button" class="btn-ghost btn-sm" title="Queue steering nudge for the next wave of an active running campaign">Send Nudge</button>
+            <button id="btn-steer-continue" type="button" class="btn-primary btn-sm" title="Extend this campaign in-place from the selected frame using Variants × Waves (optional steering note)">Extend Same Campaign (+1)</button>
+          </div>
+        </section>
+
+        <!-- Right column: Searchable Live ComfyUI LoRA Drawer -->
+        <aside class="panel stack lora-sidebar" id="lora-sidebar">
+          <div class="panel-head">
+            <h2>Live LoRA Catalog</h2>
+            <div class="btn-row">
+              <button id="btn-open-lora-editor" type="button" class="btn-accent btn-xs" title="Edit Strength, triggers and notes in my-loras.md (saved as persistent overrides)">Edit Catalog</button>
+              <button id="btn-sync-catalog" class="btn-ghost btn-xs">Probe</button>
+              <button id="btn-collapse-loras" type="button" class="btn-ghost btn-xs" title="Hide LoRA drawer to widen Brief & Inspector">Hide &rarr;</button>
+            </div>
+          </div>
+          <div class="filter-row">
+            <input id="inp-lora-search" type="search" placeholder="Search LoRAs, triggers, categories..." />
+            <select id="sel-lora-cat">
+              <option value="all">All</option>
+              <option value="sliders">sliders</option>
+              <option value="general">general</option>
+              <option value="char">char</option>
+              <option value="insta_group">insta_group</option>
+              <option value="sfw">sfw</option>
+              <option value="system">system</option>
+            </select>
+          </div>
+          <div id="lora-catalog-drawer" class="lora-drawer"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 2: BATCH REVIEW & CULLING -->
+    <section id="tab-review" class="tab-panel">
+      <div class="review-toolbar panel">
+        <div class="filter-pills" id="review-filters">
+          <button class="filter-pill active" data-filter="unreviewed">Unreviewed</button>
+          <button class="filter-pill" data-filter="audit">Needs Audit (5%)</button>
+          <button class="filter-pill" data-filter="vlm_high">VLM &ge; 85%</button>
+          <button class="filter-pill" data-filter="repair">Repair Candidates (7–9)</button>
+          <button class="filter-pill" data-filter="winners">Winners (9–10)</button>
+          <button class="filter-pill" data-filter="all">All Frames</button>
+        </div>
+
+        <div class="review-actions">
+          <select id="sel-review-campaign" style="width:210px" title="Filter review queue by campaign">
+            <option value="">All Campaigns</option>
+          </select>
+          <label class="checkbox-inline">
+            <input id="chk-auto-advance" type="checkbox" checked />
+            <span>Auto-advance on 1–0 rating</span>
+          </label>
+          <div class="segmented" id="review-view-switch">
+            <button type="button" class="seg-btn active" data-view="loupe">Loupe + Side Prompt</button>
+            <button type="button" class="seg-btn" data-view="grid">Grid View</button>
+          </div>
+          <span id="pending-review-count" class="score-pill">0 Staged</span>
+          <button id="btn-review-learn" type="button" class="btn-ghost btn-sm" title="Ask SLM to distill recent rated feedback into Krea 2 skill">Learn Skill</button>
+          <button id="btn-submit-reviews" class="btn-primary">Submit Batch Review</button>
+          <button id="btn-launch-next-round" class="btn-accent">Submit &amp; Launch Round R+1</button>
+        </div>
+      </div>
+
+      <div class="hotkey-legend">
+        <span><strong>Keys:</strong> <kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd>=10 Aesthetic · <kbd>Z</kbd>/<kbd>C</kbd>/<kbd>V</kbd> Prompt Fit (Miss/Partial/Hit) · <kbd>&larr;</kbd><kbd>&rarr;</kbd> Prev/Next · <kbd>Space</kbd> Toggle A/B Parent</span>
+        <span><strong>Tags:</strong> <kbd>U</kbd> wrong-subject · <kbd>F</kbd> ugly-face · <kbd>E</kbd> extra-limbs · <kbd>M</kbd> missing-fingers · <kbd>X</kbd> missing-limbs · <kbd>W</kbd> wrong-action · <kbd>L</kbd> overcooked-lora · <kbd>S</kbd> plastic-skin · <kbd>P</kbd> great-pose · <kbd>O</kbd> off-prompt-good · <kbd>K</kbd> keep-seed-refine</span>
+      </div>
+
+      <!-- Loupe Mode: Image LEFT + Full 9-Section Prompt & Tag Controls RIGHT -->
+      <div id="loupe-workspace" class="loupe-workspace">
+        <div class="panel loupe-image-col">
+          <div class="loupe-nav-bar">
+            <button id="btn-loupe-prev" class="btn-ghost btn-sm">&larr; Prev</button>
+            <span id="loupe-counter">0 / 0</span>
+            <button id="btn-loupe-ab" class="btn-ghost btn-sm">Toggle Parent A/B (Space)</button>
+            <button id="btn-loupe-next" class="btn-ghost btn-sm">Next &rarr;</button>
+          </div>
+          <div id="loupe-seq-strip" class="loupe-seq-strip" aria-label="Frame sequence navigation"></div>
+          <div class="loupe-stage" id="loupe-stage">
+            <div class="ab-empty" id="loupe-empty">No images in this review filter yet.</div>
+            <div id="loupe-loading" class="loupe-loading hidden">Loading frame...</div>
+            <div id="loupe-error" class="loupe-error hidden"></div>
+            <img id="loupe-img" class="loupe-img hidden" alt="Review frame" />
+            <img id="loupe-parent-img" class="loupe-img hidden" alt="Parent frame" />
+          </div>
+          <div class="loupe-strip-head">
+            <span>Aesthetic / Visual Rating (1 = Poor &middot; 10 = Winner)</span>
+            <span id="loupe-rating-status" class="subtitle">Unrated</span>
+          </div>
+          <div class="rating-strip" id="loupe-rating-strip"></div>
+          <div class="adherence-row">
+            <span class="adherence-label">Prompt Fit:</span>
+            <div class="adherence-strip" id="loupe-adherence-strip"></div>
+            <span id="loupe-adherence-status" class="subtitle">Auto / Unset</span>
+          </div>
+          <div class="tag-strip" id="loupe-tag-strip"></div>
+
+          <!-- Section 22: Rich Natural-Language Feedback & Dual-Mode Steering -->
+          <div class="subcard loupe-feedback-box" id="loupe-feedback-box">
+            <div class="panel-head" style="margin-bottom:4px">
+              <div class="segmented" id="loupe-feedback-mode-switch">
+                <button type="button" class="seg-btn active" data-fmode="critique">Taste / Critique Note</button>
+                <button type="button" class="seg-btn" data-fmode="pivot">Creative Direction / Pivot</button>
+              </div>
+              <button id="btn-loupe-distill-skill" type="button" class="btn-ghost btn-xs" title="Open Learn Skill pre-filled with this frame's rating, tags, and critique note">Distill into Skill</button>
+            </div>
+            <div class="feedback-routing-legend">
+              <strong>What each affects:</strong>
+              <span><strong>Ratings &amp; Tags</strong> &rarr; VLM calibration &amp; LoRA posteriors</span> &middot;
+              <span><strong>Critique Note</strong> &rarr; Skill &amp; Eq 5 retrieval memory</span> &middot;
+              <span><strong>Creative Pivot</strong> &rarr; Immediate section-locked &amp; LoRA-injected evolution</span>
+            </div>
+            <textarea id="loupe-notes-input" rows="3" placeholder="Taste / critique note (e.g. 'Background looks unnatural; lighting and skin texture are great — remember this look for Skill/retrieval')..."></textarea>
+
+            <div id="loupe-pivot-panel" class="pivot-panel hidden">
+              <div class="pivot-head">
+                <span class="subtitle"><strong>9-Section Locks</strong> (click to cycle: Auto &rarr; <span class="keep-txt">KEEP</span> &rarr; <span class="change-txt">CHANGE</span>)</span>
+                <button id="btn-pivot-preset-pose" type="button" class="btn-ghost btn-xs">Keep Subject+Scenery · Pivot Pose+Action</button>
+              </div>
+              <div id="pivot-section-chips" class="pivot-section-chips"></div>
+              <div class="pivot-lora-row">
+                <input id="inp-pivot-loras" type="text" placeholder="Inject LoRAs (optional, e.g. neon_glow:0.7, detail_slider:0.4)" />
+                <select id="sel-pivot-lora-pick" title="Quick-add a LoRA from your catalog"></select>
+              </div>
+              <div class="pivot-opts-row">
+                <label class="inline-check compact" title="Auto-unlocks when pose, action, or camera is marked CHANGE">
+                  <input id="chk-pivot-lock-seed" type="checkbox" />
+                  <span id="lbl-pivot-lock-seed">Lock Seed (auto-unlocks on pose/camera pivot)</span>
+                </label>
+                <label class="pivot-num"><span>Variants</span><input id="inp-pivot-variants" type="number" min="1" max="10" value="2" /></label>
+                <label class="pivot-num"><span>Waves</span><input id="inp-pivot-waves" type="number" min="1" max="20" value="2" /></label>
+              </div>
+              <div class="btn-row">
+                <button id="btn-launch-directed-pivot" type="button" class="btn-accent btn-sm" title="Create a brand-new forked campaign using Variants × Waves">Launch Directed Pivot Fork (2&times;2)</button>
+                <button id="btn-pivot-steer-same" type="button" class="btn-primary btn-sm" title="Extend this same campaign in-place using Variants × Waves (optional note/locks/LoRAs)">Extend Same Campaign (2&times;2)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <aside id="loupe-prompt-pane" class="panel loupe-prompt-col">
+          <div class="panel-head">
+            <h3>Full Prompt &amp; Config (Verify Image vs. Prompt)</h3>
+            <span id="loupe-meta-badge" class="lineage-pill">--</span>
+          </div>
+          <div class="subcard">
+            <h4>Target Brief</h4>
+            <p id="loupe-brief-text" class="brief-text"></p>
+          </div>
+          <div class="subcard">
+            <h4>Active LoRAs &amp; Generation Params</h4>
+            <div id="loupe-loras-chips" class="chip-wrap"></div>
+            <div id="loupe-params-line" class="mono-line"></div>
+          </div>
+          <div class="subcard">
+            <h4>Complete 9-Section Prompt Sent to ComfyUI</h4>
+            <pre id="loupe-full-prompt" class="prompt-pre tall"></pre>
+          </div>
+          <div class="subcard">
+            <div class="panel-head" style="margin-bottom:4px">
+              <h4>VLM 7-Axis Split Score &amp; Critique</h4>
+              <div id="loupe-split-pills" class="btn-row"></div>
+            </div>
+            <div id="loupe-rubric-mini" class="rubric-bars"></div>
+            <p id="loupe-critique-text" class="critique-text"></p>
+          </div>
+        </aside>
+      </div>
+
+      <!-- High-Density Expandable Grid Mode -->
+      <div id="cull-grid" class="cull-grid hidden"></div>
+    </section>
+
+    <!-- TAB 3: LEARNING CURVES & LORA INTELLIGENCE -->
+    <section id="tab-telemetry" class="tab-panel">
+      <div class="kpi-row" id="telemetry-kpis"></div>
+
+      <div class="charts-grid">
+        <div class="panel chart-card">
+          <h3>Iter-1 &amp; Best Episode Loss (1 &minus; Q)</h3>
+          <div id="chart-iter-loss" class="svg-chart"></div>
+        </div>
+        <div class="panel chart-card">
+          <h3>Critic Eval Loss (L<sub>eval</sub> MSE, Spearman &rho;<sub>s</sub>, Kendall &tau;<sub>b</sub>)</h3>
+          <div id="chart-eval-loss" class="svg-chart"></div>
+        </div>
+        <div class="panel chart-card">
+          <h3>Inner Trust-Region Learning Rate (&eta;<sub>inner</sub>)</h3>
+          <div id="chart-inner-lr" class="svg-chart"></div>
+        </div>
+        <div class="panel chart-card">
+          <h3>Outer LoRA Plasticity Decay (K<sub>outer</sub>) &amp; Steps-to-Target</h3>
+          <div id="chart-outer-lr" class="svg-chart"></div>
+        </div>
+      </div>
+
+      <div class="tables-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h3>Empirical LoRA Leaderboard (Eq 6 &amp; Eq 7)</h3>
+            <button id="btn-export-lora-notes" class="btn-accent btn-sm">Export Proven Sweet-Spots to my_lora_notes.json</button>
+          </div>
+          <div id="lora-leaderboard" class="table-wrap"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h3>Pairwise LoRA Synergy / Clash Matrix (&Psi;, Eq 7)</h3>
+          </div>
+          <div id="synergy-clash-matrix" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: POLICY SLIDERS & FORMULA AUDIT -->
+    <section id="tab-policy" class="tab-panel">
+      <div class="policy-grid">
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Policy Hyperparameters (Default vs. Recommended)</h2>
+              <p class="subtitle">Rubric weights auto-renormalize to 1.00. Recommended badges require N<sub>H</sub> &ge; 20, &ge; 4 lineages, CV win, and 90% CI &le; 0.12.</p>
+            </div>
+            <div class="btn-row">
+              <span id="calib-status-pill" class="status-pill">Calibration: --</span>
+              <button id="btn-apply-rec" class="btn-accent btn-sm" disabled>Apply Recommended</button>
+              <button id="btn-reset-hp" class="btn-ghost btn-sm">Reset All Defaults</button>
+              <button id="btn-save-hp" class="btn-primary btn-sm">Save Current</button>
+            </div>
+          </div>
+          <div id="policy-sliders" class="slider-grid"></div>
+        </section>
+
+        <section class="panel stack">
+          <div class="panel-head">
+            <h2>Live Formula Audit (Eq 1–7, Offline KaTeX)</h2>
+            <button id="btn-refresh-audit" class="btn-ghost btn-sm">Refresh Audit</button>
+          </div>
+          <div id="formula-cards" class="formula-cards"></div>
+          <div class="subcard">
+            <h4>Live Eq 1 Sample Calculation &amp; Analytical &eta;<sub>inner</sub>(Q)</h4>
+            <div id="chart-eta-analytical" class="svg-chart short"></div>
+            <pre id="audit-live-json" class="mono-pre"></pre>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 5: RAW SLM I/O & WIRE LOGS (Section 8) -->
+    <section id="tab-rawio" class="tab-panel">
+      <div class="review-toolbar panel">
+        <div class="head-badges">
+          <h2>Raw <code>llama.cpp</code> SLM I/O Stream &amp; Skill Traceability</h2>
+          <span id="rawio-count-pill" class="score-pill">0 Calls</span>
+        </div>
+        <div class="review-actions">
+          <select id="sel-rawio-campaign" style="width:210px" title="Filter by campaign">
+            <option value="">All Campaigns</option>
+          </select>
+          <select id="sel-rawio-phase" style="width:165px" title="Filter by phase">
+            <option value="">All Phases</option>
+            <option value="phase_a_planner">phase_a_planner</option>
+            <option value="phase_c_critic">phase_c_critic</option>
+            <option value="skill_learn">skill_learn</option>
+          </select>
+          <select id="sel-rawio-status" style="width:120px" title="Filter by status">
+            <option value="">All Status</option>
+            <option value="ok">OK only</option>
+            <option value="error">Errors only</option>
+          </select>
+          <button id="btn-rawio-toggle-skill" type="button" class="btn-ghost btn-sm">Krea 2 Skill Injection</button>
+          <button id="btn-rawio-refresh" type="button" class="btn-primary btn-sm">Refresh</button>
+        </div>
+      </div>
+
+      <div id="rawio-skill-panel" class="panel stack-sm hidden" style="margin-bottom:12px">
+        <div class="panel-head">
+          <h3>Where <code>krea2-prompting</code> Is Injected</h3>
+          <select id="sel-rawio-skill-domain" style="width:170px">
+            <option value="general">general (poses.md)</option>
+            <option value="portrait">portrait (photoreal.md)</option>
+            <option value="adult_explicit">adult_explicit (adult.md)</option>
+            <option value="style">style (styles.md)</option>
+          </select>
+        </div>
+        <div id="rawio-skill-body" class="stack-sm"></div>
+      </div>
+
+      <div class="rawio-layout">
+        <aside class="panel stack-sm rawio-list-col">
+          <div class="panel-head">
+            <h3>Every <code>llama-server.exe</code> Call (OK &amp; Failed)</h3>
+          </div>
+          <div id="rawio-call-list" class="rawio-call-list">
+            <div class="subtitle">Loading raw LLM call log...</div>
+          </div>
+        </aside>
+
+        <section class="panel stack rawio-detail-col">
+          <div id="rawio-detail-body" class="stack">
+            <div class="ab-empty">Select any call on the left to inspect the exact JSON sent to <code>POST /v1/chat/completions</code>, raw <code>reasoning_content</code>, unprocessed <code>content</code>, and any errors/warnings.</div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <!-- HUMAN-IN-THE-LOOP SKILL LEARNING MODAL (Section 7) -->
+  <div id="learn-modal" class="modal hidden">
+    <div class="modal-card wide panel">
+      <div class="panel-head">
+        <div>
+          <h3>Learn Skill — Safe SLM Rule Proposal &amp; Diff Review</h3>
+          <span class="subtitle">Distill your preferences into <code>krea2-prompting</code> with structural guardrails, diff preview, and 1-click backup revert.</span>
+        </div>
+        <button id="btn-close-learn-modal" type="button" class="btn-ghost btn-xs">Close</button>
+      </div>
+
+      <div class="profiles-layout">
+        <div class="stack">
+          <div class="row-2">
+            <label>
+              <span>Target Skill File</span>
+              <select id="sel-learn-file"></select>
+            </label>
+            <label class="checkbox-inline" style="align-self:end;padding-bottom:6px">
+              <input id="chk-learn-evidence" type="checkbox" checked />
+              <span>Include recent rated / selected frame context</span>
+            </label>
+          </div>
+          <label>
+            <span>Your Preference / Fix Instruction for the SLM</span>
+            <textarea id="inp-learn-feedback" rows="3" placeholder="e.g. 'Never default to studio grey backdrops for casual portraits; always specify realistic environmental backgrounds and natural skin pores.'"></textarea>
+          </label>
+          <div class="btn-row">
+            <button id="btn-learn-propose" type="button" class="btn-primary btn-sm">Ask SLM to Propose Update</button>
+            <span id="learn-status-text" class="subtitle"></span>
+          </div>
+
+          <div id="learn-proposal-section" class="subcard stack-sm hidden">
+            <div class="panel-head">
+              <strong id="learn-proposal-summary">Proposed Update</strong>
+              <span id="learn-call-link" class="chip">Call --</span>
+            </div>
+            <p id="learn-proposal-rationale" class="critique-text" style="margin:0"></p>
+            <div id="learn-validation-box" class="stack-sm"></div>
+            <div>
+              <h4>Unified Diff Preview</h4>
+              <pre id="learn-diff-view" class="diff-pre"></pre>
+            </div>
+            <details>
+              <summary class="subtitle" style="cursor:pointer">Edit Full Proposed File Before Saving (Optional)</summary>
+              <textarea id="learn-proposed-text" rows="10" style="font-family:var(--mono);font-size:11.5px;margin-top:6px"></textarea>
+            </details>
+            <div class="btn-row" style="justify-content:flex-end">
+              <button id="btn-learn-apply" type="button" class="btn-accent btn-sm">Approve &amp; Save (Backup First)</button>
+            </div>
+          </div>
+        </div>
+
+        <aside class="subcard stack-sm profile-val-col">
+          <div class="panel-head">
+            <h4>Skill Backups &amp; 1-Click Revert</h4>
+          </div>
+          <div id="learn-backups-list" class="val-list">
+            <div class="subtitle">No backups yet.</div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- SETTINGS PROFILES & DEPENDENCY PATHS MODAL -->
+  <div id="profiles-modal" class="modal hidden">
+    <div class="modal-card wide panel">
+      <div class="panel-head">
+        <div>
+          <h3>Settings Profiles &amp; Dependency Paths</h3>
+          <span class="subtitle">Saved on disk under <code>refiner_data/profiles/*.json</code> — swap models, llama.cpp, ComfyUI, workflows &amp; LoRA folders cleanly.</span>
+        </div>
+        <button id="btn-close-profiles-modal" type="button" class="btn-ghost btn-xs">Close</button>
+      </div>
+
+      <div class="profile-toolbar">
+        <label class="switcher-label">
+          <span>Saved Profile</span>
+          <select id="sel-profile-list"></select>
+        </label>
+        <div class="btn-row">
+          <button id="btn-profile-activate" type="button" class="btn-accent btn-xs">Load &amp; Activate</button>
+          <button id="btn-profile-save-as" type="button" class="btn-ghost btn-xs">+ Save As New</button>
+          <button id="btn-profile-export" type="button" class="btn-ghost btn-xs">Export JSON</button>
+          <button id="btn-profile-import" type="button" class="btn-ghost btn-xs">Import JSON</button>
+          <input id="profile-import-file" type="file" accept="application/json,.json" class="hidden" />
+          <button id="btn-profile-delete" type="button" class="btn-danger btn-xs">Delete</button>
+        </div>
+      </div>
+
+      <div class="profiles-layout">
+        <form id="profile-form" class="profile-fields-col">
+          <div class="row-2">
+            <label>
+              <span>Profile Name (slug)</span>
+              <input id="prof-name" type="text" required placeholder="e.g. rtx5080-fast" />
+            </label>
+            <label>
+              <span>Description</span>
+              <input id="prof-desc" type="text" placeholder="Short note about this setup" />
+            </label>
+          </div>
+
+          <div class="subcard stack-sm">
+            <h4>llama.cpp &amp; VRAM Runtime</h4>
+            <label><span>llama-server.exe Path</span><input data-prof-key="llama_server_exe" type="text" /></label>
+            <div class="row-3">
+              <label><span>LLM Port</span><input data-prof-key="llama_port" type="number" min="1024" max="65535" /></label>
+              <label><span>Embed Port</span><input data-prof-key="embed_port" type="number" min="1024" max="65535" /></label>
+              <label><span>Context Size</span><input data-prof-key="llama_ctx_size" type="number" min="2048" max="131072" /></label>
+            </div>
+            <div class="row-2">
+              <label>
+                <span>Default VRAM Mode</span>
+                <select data-prof-key="vram_mode">
+                  <option value="ram_warm_ping_pong">ram_warm_ping_pong (128GB RAM Warm)</option>
+                  <option value="wave_ping_pong">wave_ping_pong</option>
+                  <option value="comfy_free_only">comfy_free_only</option>
+                  <option value="co_resident">co_resident</option>
+                </select>
+              </label>
+              <label><span>Extra llama-server Flags</span><input data-prof-key="llama_extra_flags" type="text" /></label>
+            </div>
+          </div>
+
+          <div class="subcard stack-sm">
+            <h4>Local GGUF Models</h4>
+            <label><span>Models Root Folder (MODELS_ROOT)</span><input data-prof-key="models_root" type="text" /></label>
+            <label><span>Default Text Planner GGUF (Phase A)</span><input data-prof-key="planner_model" type="text" /></label>
+            <label><span>Default Vision Critic GGUF (Phase C, +mmproj)</span><input data-prof-key="vlm_model" type="text" /></label>
+            <label><span>Vision mmproj Override GGUF (optional)</span><input data-prof-key="vlm_mmproj_path" type="text" /></label>
+            <label><span>CPU Embedding GGUF (0 MB VRAM)</span><input data-prof-key="embed_model" type="text" /></label>
+          </div>
+
+          <div class="subcard stack-sm">
+            <h4>ComfyUI &amp; Workflows</h4>
+            <div class="row-2">
+              <label><span>ComfyUI URL</span><input data-prof-key="comfy_url" type="text" /></label>
+              <label><span>Default Checkpoint</span><input data-prof-key="default_checkpoint" type="text" /></label>
+            </div>
+            <label><span>Source Workflow API JSON</span><input data-prof-key="source_workflow_path" type="text" /></label>
+            <label><span>Cached Local Workflow JSON</span><input data-prof-key="local_workflow_path" type="text" /></label>
+          </div>
+
+          <div class="subcard stack-sm">
+            <h4>LoRAs &amp; Prompting Skills</h4>
+            <div class="row-2">
+              <label><span>LoRA Scan Folder (Krea)</span><input data-prof-key="lora_scan_dir" type="text" /></label>
+              <label><span>ComfyUI LoRA Root</span><input data-prof-key="lora_comfy_root" type="text" /></label>
+            </div>
+            <div class="row-2">
+              <label><span>lora_cache.json Path</span><input data-prof-key="lora_cache_path" type="text" /></label>
+              <label><span>my_lora_notes.json Path</span><input data-prof-key="lora_notes_path" type="text" /></label>
+            </div>
+            <div class="row-2">
+              <label><span>my-loras.md Path</span><input data-prof-key="krea_loras_md" type="text" /></label>
+              <label><span>krea2-prompting Skill Dir</span><input data-prof-key="krea_skill_dir" type="text" /></label>
+            </div>
+          </div>
+
+          <div class="btn-row" style="justify-content:flex-end">
+            <button id="btn-profile-validate" type="button" class="btn-ghost btn-sm">Validate Paths</button>
+            <button id="btn-profile-save" type="button" class="btn-ghost btn-sm">Save Profile</button>
+            <button id="btn-profile-save-activate" type="submit" class="btn-primary btn-sm">Save &amp; Activate</button>
+          </div>
+        </form>
+
+        <aside class="subcard profile-val-col">
+          <div class="panel-head">
+            <h4>Dependency Health Check</h4>
+            <span id="profile-val-summary" class="status-pill">--</span>
+          </div>
+          <div id="profile-validation-list" class="val-list"></div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- FORK CAMPAIGN MODAL -->
+  <div id="fork-modal" class="modal hidden">
+    <div class="modal-card panel">
+      <div class="panel-head">
+        <h3>Fork Campaign</h3>
+        <button id="btn-close-fork-modal" type="button" class="btn-ghost btn-xs">Close</button>
+      </div>
+      <form id="fork-form" class="form-stack">
+        <div id="fork-source-info" class="subtitle"></div>
+        <label>
+          <span>New Campaign Title</span>
+          <input id="fork-title" type="text" required />
+        </label>
+        <label>
+          <span>Brief(s) — one per line</span>
+          <textarea id="fork-briefs" rows="3" required></textarea>
+        </label>
+        <div class="row-2">
+          <label>
+            <span>Brief Domain</span>
+            <select id="fork-domain">
+              <option value="general">general</option>
+              <option value="adult_explicit">adult_explicit</option>
+              <option value="portrait">portrait</option>
+              <option value="style">style</option>
+            </select>
+          </label>
+          <label>
+            <span>Mode</span>
+            <select id="fork-mode">
+              <option value="batch_wave">Batch Wave</option>
+              <option value="interactive">Live Single (B=1)</option>
+            </select>
+          </label>
+        </div>
+        <div class="row-3">
+          <label>
+            <span>Wave Size (B)</span>
+            <input id="fork-wave-size" type="number" min="1" max="50" value="10" />
+          </label>
+          <label>
+            <span>Max Waves</span>
+            <input id="fork-max-waves" type="number" min="1" max="20" value="2" />
+          </label>
+          <label>
+            <span>Target Images</span>
+            <input id="fork-target-images" type="number" min="1" max="250" value="10" />
+          </label>
+        </div>
+        <div id="fork-iter-options" class="subcard hidden">
+          <div id="fork-iter-label" class="subtitle"></div>
+          <label class="checkbox-inline" style="margin-top:6px">
+            <input id="chk-fork-lock-seed" type="checkbox" checked />
+            <span>Lock seed from this frame (surgical variation)</span>
+          </label>
+        </div>
+        <div class="btn-row" style="justify-content:flex-end">
+          <button id="btn-cancel-fork" type="button" class="btn-ghost btn-sm">Cancel</button>
+          <button type="submit" class="btn-primary btn-sm">Create &amp; Launch Fork</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- SECTION 15: TRAINING-ONLY HISTORICAL COMFYUI IMPORT MODAL -->
+  <div id="training-import-modal" class="modal hidden">
+    <div class="modal-card panel" style="max-width:640px">
+      <div class="panel-head">
+        <h3>Training-Only ComfyUI Archive Import (0 Renders)</h3>
+        <button id="btn-close-training-modal" type="button" class="btn-ghost btn-xs">Close</button>
+      </div>
+      <p class="subtitle">
+        Scan a folder of past ComfyUI <code>.png</code> outputs, extract embedded prompt/LoRA/checkpoint metadata, score with Phase C Vision Critic (1 warm load, 0 ComfyUI renders), bootstrap Eq 5/6/7 posteriors, and mine Good vs Bad trends for <strong>Learn Skill</strong>.
+      </p>
+      <form id="training-import-form" class="form-stack">
+        <label>
+          <span>Historical ComfyUI Output Folder</span>
+          <input id="inp-train-folder" type="text" placeholder="e.g. D:\ComfyUI\output or \\wsl$\Ubuntu\...\ComfyUI\output" required />
+        </label>
+        <div class="row-3">
+          <label>
+            <span>Checkpoint Filter (substring)</span>
+            <input id="inp-train-ckpt-filter" type="text" value="krea" placeholder="krea (blank = all)" />
+          </label>
+          <label>
+            <span>Brief Domain</span>
+            <select id="sel-train-domain">
+              <option value="general">general</option>
+              <option value="adult_explicit">adult_explicit</option>
+              <option value="portrait">portrait</option>
+              <option value="style">style</option>
+            </select>
+          </label>
+          <label>
+            <span>Max Images</span>
+            <input id="inp-train-max" type="number" min="1" max="500" value="50" />
+          </label>
+        </div>
+        <div class="btn-row">
+          <label class="inline-check compact"><input id="chk-train-recursive" type="checkbox" checked /><span>Scan Subfolders</span></label>
+          <label class="inline-check compact"><input id="chk-train-score" type="checkbox" checked /><span>Run Phase C Vision Scoring (Qwen4 + mmproj)</span></label>
+        </div>
+        <div class="btn-row">
+          <button id="btn-scan-training" type="button" class="btn-ghost btn-sm">Scan &amp; Preview Folder</button>
+          <button type="submit" class="btn-primary btn-sm">Start Training Analysis</button>
+          <button id="btn-cancel-training" type="button" class="btn-ghost btn-sm">Cancel</button>
+        </div>
+        <div id="training-scan-output" class="subcard hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- LORA CATALOG EDITOR (my-loras.md + my_lora_notes.json) -->
+  <div id="lora-catalog-modal" class="modal hidden">
+    <div class="modal-card wide panel lora-editor-card">
+      <div class="panel-head">
+        <div>
+          <h3>Edit LoRA Catalog</h3>
+          <span class="subtitle">Strength, triggers and notes write to <code>my_lora_notes.json</code> so <code>sync_loras.bat</code> cannot clobber them, then rewrite <code>my-loras.md</code> for Phase A.</span>
+        </div>
+        <button id="btn-close-lora-editor" type="button" class="btn-ghost btn-xs">Close</button>
+      </div>
+      <div class="lora-editor-toolbar">
+        <input id="inp-lora-editor-search" type="search" placeholder="Search path, triggers, notes..." />
+        <select id="sel-lora-editor-cat">
+          <option value="all">All categories</option>
+          <option value="sliders">sliders</option>
+          <option value="general">general</option>
+          <option value="char">char</option>
+          <option value="insta_group">insta_group</option>
+          <option value="sfw">sfw</option>
+          <option value="system">system</option>
+        </select>
+        <div id="lora-editor-meta" class="chip-wrap"></div>
+        <span id="lora-editor-dirty" class="subtitle">No unsaved changes</span>
+        <div class="btn-row" style="margin-left:auto">
+          <button id="btn-lora-editor-reload" type="button" class="btn-ghost btn-sm">Reload</button>
+          <button id="btn-lora-editor-save" type="button" class="btn-primary btn-sm" disabled>Save Overrides</button>
+        </div>
+      </div>
+      <div class="lora-editor-layout">
+        <div class="table-wrap lora-editor-table-wrap">
+          <table class="lora-editor-table">
+            <thead>
+              <tr>
+                <th>LoRA</th>
+                <th>Cat</th>
+                <th>Strength</th>
+                <th>Triggers</th>
+                <th>Notes</th>
+                <th>Skip</th>
+              </tr>
+            </thead>
+            <tbody id="lora-editor-tbody">
+              <tr><td colspan="6" class="subtitle">Loading catalog…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <aside class="subcard stack-sm lora-editor-detail">
+          <div id="lora-editor-empty" class="subtitle">Select a LoRA to edit strength (e.g. <code>0.4-1.0</code>, not <code>&gt;2</code>), keywords and notes.</div>
+          <form id="lora-editor-form" class="form-stack hidden" onsubmit="return false">
+            <div>
+              <h4>Selected LoRA</h4>
+              <div id="lora-editor-path" class="mono-pre" style="max-height:none;white-space:pre-wrap"></div>
+            </div>
+            <div class="row-2">
+              <label>
+                <span>Category</span>
+                <select id="sel-lora-editor-row-cat">
+                  <option value="char">char</option>
+                  <option value="general">general</option>
+                  <option value="insta_group">insta_group</option>
+                  <option value="sfw">sfw</option>
+                  <option value="sliders">sliders</option>
+                  <option value="system">system</option>
+                </select>
+              </label>
+              <label class="inline-check compact" style="align-self:end;padding-bottom:8px">
+                <input id="chk-lora-editor-ignore" type="checkbox" />
+                <span>Ignore (hide from catalog / skip on next sync)</span>
+              </label>
+            </div>
+            <label>
+              <span>Strength (saved as-is into my-loras.md)</span>
+              <input id="inp-lora-editor-strength" type="text" placeholder="0.4-1.0 or 0.8 or -4 to 6" />
+            </label>
+            <div class="row-3">
+              <label><span>Min</span><input id="inp-lora-editor-wmin" type="number" step="0.1" /></label>
+              <label><span>Recommended</span><input id="inp-lora-editor-wprior" type="number" step="0.1" /></label>
+              <label><span>Max</span><input id="inp-lora-editor-wmax" type="number" step="0.1" /></label>
+            </div>
+            <button id="btn-lora-editor-apply-range" type="button" class="btn-ghost btn-xs">Apply min/rec/max into Strength</button>
+            <label>
+              <span>Triggers / Keywords (comma-separated)</span>
+              <textarea id="inp-lora-editor-triggers" rows="3" placeholder="none, or zittifa, tifa lockhart"></textarea>
+            </label>
+            <label>
+              <span>Notes (shown to Phase A planner)</span>
+              <textarea id="inp-lora-editor-notes" rows="7" placeholder="How to use this LoRA on Krea 2 Turbo. Keep Civitai pony/illustrious weights like >2 out of Krea ranges."></textarea>
+            </label>
+          </form>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- PNG PROVENANCE INSPECTOR MODAL -->
+  <div id="png-modal" class="modal hidden">
+    <div class="modal-card panel">
+      <div class="panel-head">
+        <h3>Drag-and-Drop PNG Provenance Inspector</h3>
+        <button id="btn-close-png-modal" class="btn-ghost btn-xs">Close</button>
+      </div>
+      <div id="png-dropzone" class="dropzone">
+        Drop any Refiner Studio or ComfyUI <code>.png</code> here, or click to select a file.
+        <input id="png-file-input" type="file" accept="image/png" class="hidden" />
+      </div>
+      <pre id="png-inspect-output" class="mono-pre tall"></pre>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

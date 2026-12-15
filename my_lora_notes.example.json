@@ -1,0 +1,11 @@
+{
+  "_comment": "Copy to my_lora_notes.json (gitignored). Key by ComfyUI relative path (e.g. Krea\\sfw\\file.safetensors) or bare filename. Any field set here overrides Civitai data and is preserved across re-syncs.",
+  "Krea\\sfw\\TechnoGlass_World_Morph_-_DX__Krea-2__epoch_20(1).safetensors": {
+    "strength": "0.8",
+    "triggers": [
+      "TechnoGlass"
+    ],
+    "notes": "Use TechnoGlass as an adjective; pair with (color) glass and (metal) circuits.",
+    "ignore": false
+  }
+}

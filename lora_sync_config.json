@@ -1,0 +1,24 @@
+{
+  "civitai_hosts": [
+    "civitai.red",
+    "civitai.com"
+  ],
+  "lm_studio_url": "http://localhost:1234/v1",
+  "lm_studio_model": "",
+  "cache_file": "lora_cache.json",
+  "notes_file": "my_lora_notes.json",
+  "targets": {
+    "krea": {
+      "label": "Krea 2",
+      "scan_dir": "C:\\ComfyUI\\models\\loras\\Krea",
+      "comfy_root": "C:\\ComfyUI\\models\\loras",
+      "output_md": "krea2-prompting\\references\\my-loras.md"
+    },
+    "anima": {
+      "label": "Anima",
+      "scan_dir": "C:\\ComfyUI\\models\\loras\\Anima",
+      "comfy_root": "C:\\ComfyUI\\models\\loras",
+      "output_md": "anima-prompting\\references\\my-loras.md"
+    }
+  }
+}

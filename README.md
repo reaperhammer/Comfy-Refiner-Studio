@@ -1,0 +1,76 @@
+# Comfy Refiner Studio — Local Krea 2 / Anima Prompting & T2I Self-Improving Refinement Studio
+
+Local, uncensored tooling for **ComfyUI** (Windows or WSL2) and standalone **`llama.cpp` (`llama-server.exe`)** — built for both SFW and NSFW workflows with zero cloud dependencies or refusal guardrails.
+
+1. **LoRA Metadata Sync (`sync_loras.py`):** Scans your local Krea 2 / Anima LoRA folders, pulls Civitai & `.safetensors` metadata into `lora_cache.json`, applies persistent overrides from `my_lora_notes.json`, and builds compact `my-loras.md` catalogs for `krea2-prompting` and `anima-prompting`.
+2. **T2I Self-Improving Refinement Studio (`refiner_studio/`):** A local FastAPI + zero-Node ES-module Studio Web UI (`http://127.0.0.1:8420`) wrapping your Krea 2 Turbo ComfyUI API workflow with:
+   - **Direct `llama-server.exe` RAM-Warm Ping-Pong (No LM Studio Required):** Automatically detects CUDA `llama-server.exe` (or uses `LLAMA_SERVER_EXE` / Settings Profile) with hybrid RAM+GPU flags (`-ngl -1 --fit-target 512 --cache-type-k q8_0 --cache-type-v q8_0 -fa on --jinja --no-mmproj-offload`). Default `ram_warm_ping_pong` mode keeps Krea 2 Turbo + CLIP + VAE warm in system RAM (`POST /free` with `free_memory=False`, 0% GPU VRAM) and reuses a vision-loaded `llama-server.exe` across Phase C → Wave $w+1$ Phase A when Planner & Critic share the same GGUF. Meanwhile, the 84 MB `nomic-embed-text-v1.5` embedder runs CPU-only (`-ngl 0` on port `1236`) using **0 MB GPU VRAM**.
+   - **Unified Uncensored Planner + Multimodal Vision Critic (Cross-Folder `mmproj` Pairing):** Auto-scans `MODELS_ROOT` for GGUFs and pairs same-folder `mmproj*.gguf` files first, falling back to an explicit `vlm_mmproj_path` override or family-matched projectors (`_extract_model_family()`). Works cleanly with abliterated/uncensored multimodal models (such as `Qwen4-35B-A3B-OBLITERATED-Q4_K_M.gguf` + `mmproj-Qwen4-35B-A3B-BF16.gguf`).
+   - **3-Layer PNG Provenance & Timestamp Trail:** Every rendered PNG preserves ComfyUI's native `prompt`/`workflow` chunks unchanged while embedding a `refiner_studio` JSON `tEXt` chunk (full prompt, LoRAs, seed/lock status, rubric scores, human ratings/tags), saved into `refiner_data/runs/YYYY-MM-DD_HHMM_<slug>/` with matching `.json` sidecars, `.trace.json` raw LLM/ComfyUI I/O traces, and a chronological `timeline.md` diary, plus promoted `refiner_data/winners/` PNGs and a drag-and-drop **Inspect PNG** modal.
+   - **Live Execution Telemetry, Staged Run Presets, Visual Job Queue, Campaign Manager & In-Place `Steer & Render Next (+1)`:** Real-time phase/process banner, Wave/Image counters, rolling ETA, expandable Activity Log, 1-click **Run Stage Presets** (`Single Test (1)` with fast `skip_critic` mode → `Quick Test (4)` → `Standard (10)` → `Long Run (25)` → `Marathon (50)` + profile-saved custom presets) with 1-click **Escalate Phase** promotion (`POST /api/campaigns/{id}/promote`), **Job Queue & Pipeline Progress** board (`campaign_jobs` with 4-stage wave stepper, per-job/cumulative ETA, and Raw/Frame jump links), clean **Stop / Abort** (interrupting ComfyUI + releasing `llama-server.exe` VRAM), **Campaign Manager** (status filters, disk-size badges, safe per-campaign/bulk delete & **Prune Empty / Failed** preserving `winners/` and external archive PNGs), **Fork Campaign / Fork Frame**, and **in-place `Steer & Render Next (+1)`** (`POST /api/campaigns/{id}/steer-continue`) plus mid-run `Send Nudge` steering on active multi-wave campaigns.
+   - **Tab 5 Raw SLM I/O & Wire Logs + Skill Traceability:** Dedicated **5. Raw SLM I/O & Logs** tab backed by failure-safe `llm_calls` SQLite logging + `llm_calls.jsonl` (capturing OK calls, HTTP errors, and `finish_reason=length` crashes), verbatim Request/Response JSON, plus the per-frame **Krea 2 Prompt Skill** & `workflow_patcher` inspector.
+   - **Settings Profiles & Dependency Validator (`refiner_data/profiles/*.json`):** Prominent `Load / Save Settings` topbar button + inline **Settings Profile** quick-loader bar to save, load, switch, import/export portable JSON profiles covering `llama-server.exe`, GGUF models (including `vlm_mmproj_path`), ComfyUI/workflow paths, and LoRA/skill directories with a live 13-point dependency health check.
+   - **Human-in-the-Loop Skill Learning (`Learn Skill`) & Training-Only ComfyUI Archive Import (`Train Import`):** Distill human preferences, notes, and rated evidence into `krea2-prompting` via safe SLM-proposed structured patches, YAML/marker/budget guardrails, Unified Diff Preview, and automatic timestamped backups (`refiner_data/skill_backups/`) with 1-click **Revert**. Use **Train Import** (`POST /api/training/scan` & `/api/training/import`) to ingest historical ComfyUI PNGs (0 ComfyUI renders, 1 warm Vision Critic pass, checkpoint-filtered & hash-deduplicated), bootstrap Eq 5/6/7 LoRA posteriors, and mine Good vs Bad trends (`GET /api/campaigns/{id}/trends`) directly into **Learn Skill**.
+   - **Human Walkthrough Guide (`docs/user_guide.html` / `GET /guide`):** Self-contained visual HTML guide with annotated screenshots from an end-to-end Studio walkthrough.
+   - **Structured 9-Field Brief Composer & Importance Anchors (`1–10`):** Tab 1 defaults to a required 9-section field composer (`subject`, `outfit`, `pose`, `action`, `scenery`, `camera`, `lighting`, `expression`, `style`) with per-field **1–10 importance sliders** (`9–10 LOCK` hard anchors, `5–8 HIGH`, `1–4 FLEX`), 1-click **`Auto` / `Blanks → Auto`** & **`From Frame`** helpers, plus a `Quick Text` multi-brief toggle. Locked anchors (`i >= 9`) are enforced across Phase A planning, Phase C critique checklists, and Python mutation guardrails (with automatic partial-section merging and subject-stripped Phase A historical snippets to eliminate subject drift).
+   - **Lightroom-Style Batch Review, Option B Dual Culling & Dual-Mode Steering (`1–10` Aesthetic + `Z/C/V` Prompt Fit + 11 Tags + Directed Pivots):** Keyboard-driven (`1`–`9`, `0`=10 Aesthetic/Visual rating; `Z`=`Miss`, `C`=`Partial`, `V`=`Hit` Prompt Fit; `U`=`wrong-subject`, `F`=`ugly-face`, `E`=`extra-limbs`, `M`=`missing-fingers`, `X`=`missing-limbs`, `W`=`wrong-action`, `L`=`overcooked-lora`, `S`=`plastic-skin`, `P`=`great-pose`, `O`=`off-prompt-good`, `K`=`keep-seed-refine`) with side-by-side 9-section prompt, **Taste / Critique Note** (fed into Eq 5 exemplar/anti-pattern retrieval & 1-click **Distill into Skill**), and **Creative Direction / Pivot** (`POST /api/reviews/directed-pivot` with 9-section `KEEP`/`CHANGE` locks, automatic seed unlock on pose/camera pivots, and catalog-resolved LoRA injection).
+   - **Closed-Form Self-Improvement Math Engine (`Eq 1–7`) & Telemetry:** Single-file WAL SQLite (`refiner_data/refiner_memory.sqlite`) with FTS5 `bm25()` + local `text-embedding-nomic-embed-text-v1.5` hybrid RRF retrieval, live SVG learning curves, per-LoRA shrinkage & clash detection, and `Default` vs. human-calibrated `Recommended (90% CI)` hyperparameter sliders with offline KaTeX rendering.
+
+---
+
+## Quick Start
+
+### 1. Install Dependencies
+Python 3.11+ is recommended.
+
+```powershell
+pip install -r requirements.txt
+```
+
+### 2. Configure Your Environment
+1. Copy `.env.example` to `.env` and fill in your local paths (`COMFY_URL`, `LLAMA_SERVER_EXE`, `MODELS_ROOT`, GGUF paths, and optionally `CIVITAI_API_KEY`).
+2. Update `lora_sync_config.json` with your local ComfyUI `models/loras` paths if you plan to run `sync_loras.py`.
+3. You can also configure or switch everything live inside the UI via **Load / Save Settings** (saved to `refiner_data/profiles/*.json`).
+
+### 3. Launch Refiner Studio
+Double-click `start_studio.bat` or run:
+
+```powershell
+python -m uvicorn refiner_studio.app:app --host 127.0.0.1 --port 8420
+```
+
+Open `http://127.0.0.1:8420` in your browser (or visit `http://127.0.0.1:8420/guide` for the visual HTML walkthrough). Ensure:
+- **ComfyUI** is reachable at `http://127.0.0.1:8188` (override with `COMFY_URL` in `.env` or Settings).
+- **`llama-server.exe`** (`llama.cpp` CUDA build) and your local GGUF + `mmproj` vision projector files are configured via `.env` or the **Load / Save Settings** modal (`vlm_mmproj_path`). No LM Studio UI needs to be open!
+
+### 4. Sync Local LoRA Catalogs (Optional / After Adding LoRAs)
+```powershell
+sync_loras.bat
+```
+*(Or run `python sync_loras.py --target all`.)*
+
+### 5. Run Automated Tests
+```powershell
+python -m unittest discover -s tests -v
+```
+
+---
+
+## Prompting Skills & Human-in-the-Loop Learning
+
+- `krea2-prompting/` and `anima-prompting/` contain modular prompting skill guides covering photorealism, styles, pose biomechanics, resolutions, ComfyUI setup, and optional adult/NSFW prompting references.
+- When you use **Learn Skill** inside Refiner Studio, the SLM distills your rated frames and taste notes into structured markdown patches under `## User-Learned Preferences` (with diff preview, validation guardrails, and timestamped backups in `refiner_data/skill_backups/`).
+
+---
+
+## Formula-to-Code Traceability Matrix (`v2.1.0`)
+
+| Formula | Python Function (`refiner_studio/math_engine.py`) | SQLite Storage (`refiner_studio/db.py`) | Studio UI Surface |
+|---|---|---|---|
+| **Eq 1** 7-Axis Split Soft-Veto Utility ($U_{\text{VLM}}, U_{\text{adh}}, U_{\text{aes}}$) | `compute_soft_veto_utility()` | `iterations`: `rubric_json`, `base_weighted_sum`, `veto_multiplier`, `vlm_utility`, `vlm_adherence`, `vlm_aesthetic`, `valid_rubric` | `#frame-score-badge`, `#frame-adh-badge`, `#frame-aes-badge`, `#rubric-bars`, `#veto-pill` |
+| **Eq 2** Dual Human Fusion (`1–10` Visual + `0–2` Fit) $Q_i$, PAVA $g_{\text{cal}}$ & $\mathcal{L}_{\text{eval}}$ | `fit_vlm_calibrator()`, `compute_effective_utility()`, `compute_critic_eval_loss()` | `iterations`: `human_rating`, `human_adherence`, `tags_json`, `q_raw`, `exec_effective_q`, `effective_q`; `review_batches`: `eval_loss_mse_oof`, `spearman_rho`, `kendall_tau` | `#cull-grid`, `#loupe-prompt-pane`, `#loupe-adherence-strip`, `#chart-eval-loss` |
+| **Eq 3** Constrained SLSQP QP & Cost-Weighted Youden $J_w$ | `recommend_calibrated_hyperparams()` | `calibration_snapshots`: `a_hat_json`, `tau_stop_hat`, `youden_j_w`, `ci_max_halfwidth`, `status` | `#policy-sliders` (`#badge-rec-*`, `#ci-pill-*`, `#btn-apply-rec`) |
+| **Eq 4** Lexicographic Anchor, Hysteresis Seed Lock & $\eta_{\text{inner}}$ | `decide_seed_and_step_policy()`, `compute_inner_lr()` | `iterations`: `seed_locked`, `lock_reason`, `parent_iter_id`, `rolled_back_from`, `rejected_delta_json`, `inner_lr` | `#lineage-badge`, `#lineage-filmstrip`, `#chart-inner-lr` |
+| **Eq 5** Hybrid FTS5 BM25 + Nomic Vector RRF, Version Decay & MMR | `retrieve_exemplars_and_fixes()` | `iterations_fts` (`FTS5`), `iterations.embedding_blob`, `iterations.retrieval_audit_json` | `#retrieved-recipes-drawer` |
+| **Eq 6** Precision-Weighted LoRA Shrinkage & Concave Burn Guard | `compute_lora_posteriors()` | `lora_posteriors`: `prior_w`, `learned_w`, `spread_s2`, `c_total`, `k_conf`, `k_outer`, `burn_peak_w` | `#lora-catalog-drawer`, `#chart-outer-lr` |
+| **Eq 7** Stratified UCB & Disjoint $2\times 2$ Clash Matrix $\Psi$ | `compute_ucb_and_synergy_matrix()` | `lora_pair_stats`: `pair_runs`, `psi_raw`, `psi_shrunk`, `psi_se`, `clash_status` | `#lora-leaderboard`, `#synergy-clash-matrix` |
