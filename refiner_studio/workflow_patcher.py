@@ -106,11 +106,6 @@ def _fallback_base_workflow() -> dict[str, Any]:
             "class_type": "ConditioningZeroOut",
             "_meta": {"title": "Negative (Zero Out)"},
         },
-        NODE_SEED: {
-            "inputs": {"seed": 42},
-            "class_type": "SeedNode",
-            "_meta": {"title": "Seed"},
-        },
         NODE_LATENT: {
             "inputs": {"width": 1536, "height": 1024, "batch_size": 1},
             "class_type": "EmptyLatentImage",
@@ -118,7 +113,7 @@ def _fallback_base_workflow() -> dict[str, Any]:
         },
         NODE_KSAMPLER: {
             "inputs": {
-                "seed": [NODE_SEED, 0],
+                "seed": 42,
                 "steps": 8,
                 "cfg": 1.0,
                 "sampler_name": "euler",
@@ -274,10 +269,43 @@ def patch_and_validate_workflow(
     cat_by_path = {normalize_comfy_path(x["lora_path"]): x for x in cat_loras_list}
     valid_lora_pool = list((catalog or {}).get("all_live_loras") or cat_by_path.keys())
     valid_ckpts = list((catalog or {}).get("checkpoints") or [])
+    valid_clips = list((catalog or {}).get("clips") or [])
+    valid_vaes = list((catalog or {}).get("vaes") or [])
     valid_samplers = list((catalog or {}).get("samplers") or ["euler", "er_sde"])
     valid_schedulers = list((catalog or {}).get("schedulers") or ["simple", "beta", "beta57"])
 
-    # --- Tier 3: Checkpoint & CFG hard guardrails ---
+    def _resolve_model_asset(
+        requested: str,
+        pool: list[str],
+        label: str,
+        preferred_tokens: tuple[str, ...],
+    ) -> str:
+        norm = normalize_comfy_path(requested)
+        if not pool or norm in pool:
+            return norm
+        lower_map = {v.lower(): v for v in pool}
+        if norm.lower() in lower_map:
+            matched = lower_map[norm.lower()]
+            warnings.append(f"{label}_resolved: {norm} -> {matched}")
+            return matched
+        req_base = norm.split("/")[-1].lower()
+        base_hits = [v for v in pool if v.split("/")[-1].lower() == req_base]
+        if base_hits:
+            warnings.append(f"{label}_resolved: {norm} -> {base_hits[0]}")
+            return base_hits[0]
+        hit = process.extractOne(norm, pool, scorer=fuzz.WRatio)
+        if hit and hit[1] >= 75.0:
+            warnings.append(f"{label}_resolved: {norm} -> {hit[0]}")
+            return str(hit[0])
+        for tok in preferred_tokens:
+            pref = [v for v in pool if tok in v.lower()]
+            if pref:
+                warnings.append(f"{label}_fallback_to_available: {norm} -> {pref[0]}")
+                return pref[0]
+        warnings.append(f"{label}_fallback_to_default: {norm} -> {pool[0]}")
+        return pool[0]
+
+    # --- Tier 3: Checkpoint, CLIP, VAE & CFG hard guardrails ---
     cur_ckpt = normalize_comfy_path(
         params.get("checkpoint")
         or (graph.get(NODE_CKPT, {}).get("inputs", {}) or {}).get("ckpt_name", "")
@@ -292,6 +320,20 @@ def patch_and_validate_workflow(
             cur_ckpt = valid_ckpts[0]
     if NODE_CKPT in graph and cur_ckpt:
         graph[NODE_CKPT]["inputs"]["ckpt_name"] = cur_ckpt
+
+    # Auto-resolve CLIP & VAE against live ComfyUI /object_info so different subfolder names work out of the box
+    if NODE_CLIP in graph and valid_clips:
+        cur_clip = str((graph[NODE_CLIP].get("inputs") or {}).get("clip_name") or "")
+        if cur_clip:
+            graph[NODE_CLIP]["inputs"]["clip_name"] = _resolve_model_asset(
+                cur_clip, valid_clips, "clip", ("krea", "qwen3", "qwen")
+            )
+    if NODE_VAE in graph and valid_vaes:
+        cur_vae = str((graph[NODE_VAE].get("inputs") or {}).get("vae_name") or "")
+        if cur_vae:
+            graph[NODE_VAE]["inputs"]["vae_name"] = _resolve_model_asset(
+                cur_vae, valid_vaes, "vae", ("qwen", "krea")
+            )
 
     # Hard-lock CFG to 1.0 on Krea 2 Turbo
     req_cfg = float(params.get("cfg", 1.0))
@@ -420,7 +462,7 @@ def patch_and_validate_workflow(
         ks_in["sampler_name"] = sampler
         ks_in["scheduler"] = scheduler
         ks_in["latent_image"] = [NODE_LATENT, 0]
-        ks_in["seed"] = [NODE_SEED, 0]
+        ks_in["seed"] = [NODE_SEED, 0] if NODE_SEED in graph else seed
 
     prefix = str(params.get("filename_prefix") or "krea2/refiner_studio_")
     if NODE_SAVE in graph:

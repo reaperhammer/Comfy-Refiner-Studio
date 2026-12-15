@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +26,7 @@ PROFILES_DIR = DATA_DIR / "profiles"
 ACTIVE_PROFILE_FILE = DATA_DIR / "active_profile.json"
 DB_PATH = DATA_DIR / "refiner_memory.sqlite"
 DEFAULT_SOURCE_WORKFLOW = Path(
-    os.environ.get("REFINER_SOURCE_WORKFLOW") or str(WORKFLOWS_DIR / "krea2_turbo_api.json")
+    os.environ.get("REFINER_SOURCE_WORKFLOW") or str(REPO_ROOT / "workflows" / "krea2_turbo_api.json")
 )
 LOCAL_WORKFLOW_PATH = WORKFLOWS_DIR / "krea2_turbo_api.json"
 DEFAULT_CHECKPOINT_NAME = "Krea2/krea2TurboOfficialComfy_krea2TurboMxfp8.safetensors"
@@ -35,15 +36,52 @@ DEFAULT_LLAMA_REASONING_BUDGET = 1536
 DEFAULT_LLAMA_REASONING_BUDGET_MSG = "I have to answer now."
 
 LLAMA_BACKENDS_DIR = Path.home() / ".cache" / "lm-studio" / "extensions" / "backends"
-LLAMA_SERVER_FALLBACK = Path(os.environ.get("LLAMA_SERVER_EXE") or "llama-server.exe")
+LLAMA_SERVER_FALLBACK = Path(
+    os.environ.get("LLAMA_SERVER_EXE") or ("llama-server.exe" if os.name == "nt" else "llama-server")
+)
+
+
+def resolve_executable_path(path_or_cmd: Path | str | None) -> Path | None:
+    """Resolve an executable from an explicit file path or system PATH."""
+    raw = str(path_or_cmd or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return p
+    found = shutil.which(raw)
+    if found:
+        return Path(found)
+    return None
 
 
 def resolve_default_llama_server_exe() -> Path:
-    """Auto-pick the newest installed CUDA 13 llama-server.exe (supports qwen4 + gemma4), falling back to PATH/env."""
+    """Auto-pick the newest llama-server binary (env -> LM Studio backends -> PATH -> fallback)."""
+    env_exe = resolve_executable_path(os.environ.get("LLAMA_SERVER_EXE"))
+    if env_exe is not None:
+        return env_exe
+
     if LLAMA_BACKENDS_DIR.is_dir():
-        cands = sorted(LLAMA_BACKENDS_DIR.glob("llama.cpp-win-x86_64-nvidia-cuda13-avx2-*/llama-server.exe"))
-        if cands:
-            return cands[-1]
+        bin_names = ("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server", "llama-server.exe")
+        patterns = (
+            "llama.cpp-*cuda13*",
+            "llama.cpp-*cuda12*",
+            "llama.cpp-*cuda*",
+            "llama.cpp-*vulkan*",
+            "llama.cpp-*rocm*",
+            "llama.cpp-*",
+        )
+        for pat in patterns:
+            for bname in bin_names:
+                cands = sorted(LLAMA_BACKENDS_DIR.glob(f"{pat}/{bname}"))
+                if cands:
+                    return cands[-1]
+
+    for cmd in ("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server", "llama-server.exe"):
+        found = shutil.which(cmd)
+        if found:
+            return Path(found)
+
     return LLAMA_SERVER_FALLBACK
 
 
@@ -567,7 +605,7 @@ def load_base_runtime_settings() -> dict[str, Any]:
     comfy_url = (os.environ.get("COMFY_URL") or "http://127.0.0.1:8188").rstrip("/")
     planner_model = os.environ.get("REFINER_PLANNER_MODEL") or str(DEFAULT_PLANNER_GGUF)
     vlm_model = os.environ.get("REFINER_VLM_MODEL") or str(DEFAULT_VLM_GGUF)
-    vlm_mmproj_path = os.environ.get("REFINER_VLM_MMPROJ") or str(DEFAULT_VLM_MMPROJ)
+    vlm_mmproj_path = os.environ.get("REFINER_VLM_MMPROJ") or ""
     embed_model = os.environ.get("REFINER_EMBED_MODEL") or str(DEFAULT_EMBED_GGUF)
     studio_port = int(os.environ.get("REFINER_STUDIO_PORT") or "8420")
     vram_mode = os.environ.get("REFINER_VRAM_MODE") or "ram_warm_ping_pong"
@@ -784,7 +822,7 @@ def ensure_default_profile(
         return save_profile(
             name="default",
             settings=base,
-            description="Auto-created default RTX 5080 / WSL ComfyUI / Krea 2 profile",
+            description="Auto-created default ComfyUI / Krea 2 profile",
             activate=True,
             profiles_dir=p_dir,
             active_file=a_file,
@@ -913,7 +951,21 @@ def validate_profile_dependencies(settings: dict[str, Any], check_comfy: bool = 
         detail = f"Found ({p.stat().st_size // 1024} KB)" if ok else ("Missing path" if not path_str else "File not found on disk")
         return {"key": key, "label": label, "category": category, "path": path_str, "ok": ok, "severity": sev, "detail": detail}
 
-    checks.append(_file_check("llama_server_exe", "llama-server.exe Binary", "llama.cpp", str(settings.get("llama_server_exe") or "")))
+    llama_raw = str(settings.get("llama_server_exe") or "")
+    llama_resolved = resolve_executable_path(llama_raw)
+    checks.append({
+        "key": "llama_server_exe",
+        "label": "llama-server Binary",
+        "category": "llama.cpp",
+        "path": str(llama_resolved or llama_raw),
+        "ok": llama_resolved is not None,
+        "severity": "ok" if llama_resolved is not None else "error",
+        "detail": (
+            f"Found ({llama_resolved.stat().st_size // 1024} KB)"
+            if llama_resolved is not None
+            else ("Missing path" if not llama_raw else "Executable not found on disk or PATH")
+        ),
+    })
 
     mroot = str(settings.get("models_root") or "")
     mroot_p = Path(mroot) if mroot else Path("")

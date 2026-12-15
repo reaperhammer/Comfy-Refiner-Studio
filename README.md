@@ -20,34 +20,38 @@ Local, uncensored tooling for **ComfyUI** (Windows or WSL2) and standalone **`ll
 
 ## Quick Start
 
-### 1. Install Dependencies
-Python 3.11+ is recommended.
+### 1. Prerequisites & ComfyUI Setup
+- **Python 3.11+**
+- **ComfyUI** (Windows or WSL2/Linux) reachable at `http://127.0.0.1:8188` (or set `COMFY_URL` in `.env` / Settings).
+- **Required ComfyUI Custom Node (only 1):** Install **[rgthree-comfy](https://github.com/rgthree/rgthree-comfy)** for `Power Lora Loader (rgthree)` (used by the bundled Krea 2 workflow). No `SeedNode` or other custom nodes are required.
+- **Krea 2 Models in ComfyUI:**
+  - Checkpoint: Krea 2 Turbo (e.g., `Krea2/krea2TurboOfficialComfy_krea2TurboMxfp8.safetensors`)
+  - Text Encoder / CLIP (`type: krea2`): Qwen3-VL 4B Instruct / Heretic (auto-resolved from ComfyUI `/object_info` even if stored in a different subfolder)
+  - VAE: `Qwen_Image-VAE.safetensors` (auto-resolved from ComfyUI `/object_info`)
+- **Bundled Workflow (`workflows/krea2_turbo_api.json`):** Ready out of the box and pre-wired to `workflow_patcher.py`. If you customize the graph (e.g., adding an upscaler downstream of `VAEDecode`), preserve the core node IDs (`2` = `KSampler`, `4` = `VAELoader`, `6` = `CLIPTextEncode`, `13` = `CLIPLoader`, `27` = `CheckpointLoaderSimple`, `182`/`34`/`152` = chained `Power Lora Loader (rgthree)`, `284` = `EmptyLatentImage`, `145` = `SaveImage`).
+- **Local `llama.cpp` (`llama-server`):** A modern GPU build (`llama-server.exe` / `llama-server`, CUDA/Vulkan/ROCm — auto-discovered from `LLAMA_SERVER_EXE`, LM Studio's backend cache, or system `PATH`) plus your local GGUF Planner/Vision Critic + matching `mmproj*.gguf`. Optional flags (`--fit-target`, `--reasoning-budget`, `--no-mmproj-offload`) are automatically skipped if your `llama-server` build doesn't support them.
 
+### 2. Install Python Dependencies
 ```powershell
 pip install -r requirements.txt
 ```
 
-### 2. Configure Your Environment
-1. Copy `.env.example` to `.env` and fill in your local paths (`COMFY_URL`, `LLAMA_SERVER_EXE`, `MODELS_ROOT`, GGUF paths, and optionally `CIVITAI_API_KEY`).
+### 3. Configure & First-Run Checklist
+1. Copy `.env.example` to `.env` and fill in your local paths (`COMFY_URL`, `LLAMA_SERVER_EXE`, `MODELS_ROOT`, GGUF paths, and optionally `CIVITAI_API_KEY` for `sync_loras.py`).
 2. Update `lora_sync_config.json` with your local ComfyUI `models/loras` paths if you plan to run `sync_loras.py`.
-3. You can also configure or switch everything live inside the UI via **Load / Save Settings** (saved to `refiner_data/profiles/*.json`).
-
-### 3. Launch Refiner Studio
-Double-click `start_studio.bat` or run:
+3. Launch Refiner Studio (double-click `start_studio.bat` or run):
 
 ```powershell
 python -m uvicorn refiner_studio.app:app --host 127.0.0.1 --port 8420
 ```
 
-Open `http://127.0.0.1:8420` in your browser (or visit `http://127.0.0.1:8420/guide` for the visual HTML walkthrough). Ensure:
-- **ComfyUI** is reachable at `http://127.0.0.1:8188` (override with `COMFY_URL` in `.env` or Settings).
-- **`llama-server.exe`** (`llama.cpp` CUDA build) and your local GGUF + `mmproj` vision projector files are configured via `.env` or the **Load / Save Settings** modal (`vlm_mmproj_path`). No LM Studio UI needs to be open!
+4. Open **`http://127.0.0.1:8420`** in your browser (visit **`http://127.0.0.1:8420/guide`** for the visual HTML walkthrough) and click **`Load / Save Settings`** in the top bar first to confirm the **13-point Dependency Health Check** is green before launching your first campaign.
 
 ### 4. Sync Local LoRA Catalogs (Optional / After Adding LoRAs)
 ```powershell
 sync_loras.bat
 ```
-*(Or run `python sync_loras.py --target all`.)*
+*(Or run `python sync_loras.py --target all`. Refiner Studio also probes live LoRAs directly from ComfyUI `/object_info` even before running `sync_loras.py`.)*
 
 ### 5. Run Automated Tests
 ```powershell

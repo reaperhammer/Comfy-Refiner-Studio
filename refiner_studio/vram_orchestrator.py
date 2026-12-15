@@ -1,6 +1,6 @@
-"""Direct llama-server.exe & WSL ComfyUI 16 GB RTX 5080 VRAM Ping-Pong Orchestrator.
+"""Direct llama-server & ComfyUI VRAM Ping-Pong Orchestrator.
 
-Uses the verified LocalLLM-Eval llama.cpp build and RTX 5080 hybrid RAM+GPU recipe:
+Runs standalone llama.cpp (`llama-server`) with hybrid RAM+GPU flags:
 -ngl -1 --fit-target 512 --cache-type-k q8_0 --cache-type-v q8_0 --cache-reuse 256
 --parallel 1 -b 2048 -ub 512 --jinja -fa on -t 8 --threads-batch 16 --cont-batching
 plus --mmproj <file> --no-mmproj-offload for Phase C native Vision Critics, and a
@@ -29,7 +29,71 @@ from .config import (
     DEFAULT_LLAMA_REASONING_BUDGET_MSG,
     ensure_data_dirs,
     load_runtime_settings,
+    resolve_executable_path,
 )
+
+_LLAMA_HELP_FLAG_CACHE: dict[tuple[str, int], set[str] | None] = {}
+_OPTIONAL_VALUED_FLAGS: frozenset[str] = frozenset({
+    "--fit-target",
+    "--reasoning-budget",
+    "--reasoning-budget-message",
+    "--cache-reuse",
+})
+_OPTIONAL_BOOL_FLAGS: frozenset[str] = frozenset({
+    "--no-mmproj-offload",
+})
+
+
+def probe_llama_supported_flags(exe: Path) -> set[str] | None:
+    """Inspect `llama-server --help` once per binary to detect supported optional CLI flags."""
+    try:
+        key = (str(exe.resolve()), int(exe.stat().st_mtime_ns))
+    except OSError:
+        return None
+    if key in _LLAMA_HELP_FLAG_CACHE:
+        return _LLAMA_HELP_FLAG_CACHE[key]
+    try:
+        proc = subprocess.run(
+            [str(exe), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        flags = set(re.findall(r"--[a-zA-Z0-9][a-zA-Z0-9_-]*", out))
+        result = flags if len(flags) >= 10 else None
+    except Exception:
+        result = None
+    _LLAMA_HELP_FLAG_CACHE[key] = result
+    return result
+
+
+def filter_unsupported_optional_flags(
+    cmd: list[str],
+    supported_flags: set[str] | None,
+) -> tuple[list[str], list[str]]:
+    """Strip newer optional llama.cpp flags not supported by the user's llama-server binary."""
+    if not supported_flags:
+        return list(cmd), []
+    out: list[str] = []
+    dropped: list[str] = []
+    i = 0
+    while i < len(cmd):
+        tok = cmd[i]
+        flag_name = tok.split("=", 1)[0] if tok.startswith("--") else ""
+        if flag_name in _OPTIONAL_VALUED_FLAGS and flag_name not in supported_flags:
+            dropped.append(flag_name)
+            i += 1 if "=" in tok else 2
+            continue
+        if flag_name in _OPTIONAL_BOOL_FLAGS and flag_name not in supported_flags:
+            dropped.append(flag_name)
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out, dropped
 
 _QUANT_OR_MOD_RE = re.compile(
     r"(?:^|[-_.])(?:mmproj|ud|(?:iq|q)\d+(?:[-_](?:k|0|1|l|xl|xs|xxs|nl|[ms]))+|(?:iq|q)\d+[_a-z0-9]*|"
@@ -340,8 +404,12 @@ class VRAMOrchestrator:
         startup_timeout: float = 120.0,
     ) -> dict[str, Any]:
         mp = Path(model_path)
-        if not self.llama_exe.is_file():
-            raise FileNotFoundError(f"llama-server.exe not found at {self.llama_exe}")
+        resolved_exe = resolve_executable_path(self.llama_exe)
+        if resolved_exe is None:
+            raise FileNotFoundError(
+                f"llama-server binary not found at '{self.llama_exe}' or on PATH. "
+                "Set LLAMA_SERVER_EXE in .env or configure it in Load / Save Settings."
+            )
         if not mp.is_file():
             raise FileNotFoundError(f"Model GGUF not found at {mp}")
 
@@ -399,7 +467,7 @@ class VRAMOrchestrator:
         has_reason_budget = any(tok == "--reasoning-budget" or tok.startswith("--reasoning-budget=") for tok in extra_tokens)
         has_reason_msg = any(tok == "--reasoning-budget-message" or tok.startswith("--reasoning-budget-message=") for tok in extra_tokens)
         cmd = [
-            str(self.llama_exe),
+            str(resolved_exe),
             "-m", str(mp),
             "-c", str(eff_ctx),
             "-ngl", "-1",
@@ -419,12 +487,20 @@ class VRAMOrchestrator:
         if mmproj is not None:
             cmd.extend(["--mmproj", str(mmproj), "--no-mmproj-offload"])
 
+        supported_flags = probe_llama_supported_flags(resolved_exe)
+        cmd, dropped_flags = filter_unsupported_optional_flags(cmd, supported_flags)
+
         log_fp = log_path.open("w", encoding="utf-8", errors="replace")
+        if dropped_flags:
+            log_fp.write(
+                f"[Refiner Studio] Skipped unsupported optional llama-server flags for this build: {', '.join(dropped_flags)}\n"
+            )
+            log_fp.flush()
         self._llm_log_fp = log_fp
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._llm_proc = subprocess.Popen(
             cmd,
-            cwd=str(self.llama_exe.parent),
+            cwd=str(resolved_exe.parent),
             env=self._build_llama_env(),
             stdout=log_fp,
             stderr=subprocess.STDOUT,
@@ -457,7 +533,8 @@ class VRAMOrchestrator:
     def ensure_embed_server(self, startup_timeout: float = 20.0) -> bool:
         """Lazily start 84 MB nomic-embed-text-v1.5 on CPU-only (-ngl 0, 0 MB VRAM)."""
         with self._embed_lock:
-            if not self.llama_exe.is_file() or not self.embed_gguf.is_file():
+            resolved_exe = resolve_executable_path(self.llama_exe)
+            if resolved_exe is None or not self.embed_gguf.is_file():
                 return False
             if self._embed_proc is not None and self._embed_proc.poll() is None:
                 try:
@@ -479,7 +556,7 @@ class VRAMOrchestrator:
             self._embed_log_fp = log_fp
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             cmd = [
-                str(self.llama_exe),
+                str(resolved_exe),
                 "-m", str(self.embed_gguf),
                 "--embeddings",
                 "-ngl", "0",
@@ -490,7 +567,7 @@ class VRAMOrchestrator:
             ]
             self._embed_proc = subprocess.Popen(
                 cmd,
-                cwd=str(self.llama_exe.parent),
+                cwd=str(resolved_exe.parent),
                 env=self._build_llama_env(),
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,

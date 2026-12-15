@@ -418,7 +418,7 @@ class TestRefinerEngine(unittest.TestCase):
     def test_workflow_patcher_and_catalog_guardrails(self) -> None:
         if DEFAULT_SOURCE_WORKFLOW.is_file():
             raw = json.loads(DEFAULT_SOURCE_WORKFLOW.read_text(encoding="utf-8"))
-            self.assertEqual(len(raw), 48)
+            self.assertGreaterEqual(len(raw), 12)
             stripped = strip_ui_only_nodes(raw)
         else:
             stripped = load_or_import_base_workflow()
@@ -2776,6 +2776,66 @@ class TestRefinerEngine(unittest.TestCase):
             self.assertEqual(saved["human_adherence"], 0)
             self.assertAlmostEqual(saved["vlm_aesthetic"], 0.92, places=3)
             self.assertAlmostEqual(saved["vlm_adherence"], 0.39, places=3)
+
+    def test_public_onboarding_bundled_workflow_asset_resolution_and_flag_compat(self) -> None:
+        from refiner_studio.config import load_base_runtime_settings, resolve_executable_path
+        from refiner_studio.vram_orchestrator import filter_unsupported_optional_flags
+        from refiner_studio.workflow_patcher import NODE_CLIP, NODE_KSAMPLER, NODE_SEED, NODE_VAE
+
+        # 1. Bundled workflow exists cleanly with direct KSampler seed (no SeedNode)
+        repo_root = Path(__file__).resolve().parent.parent
+        bundled = repo_root / "workflows" / "krea2_turbo_api.json"
+        self.assertTrue(bundled.is_file())
+        raw_wf = json.loads(bundled.read_text(encoding="utf-8"))
+        self.assertNotIn(NODE_SEED, raw_wf)
+        self.assertIsInstance(raw_wf[NODE_KSAMPLER]["inputs"]["seed"], int)
+
+        # Direct integer seed patching + CLIP/VAE subfolder auto-resolution
+        patched, eff, warns = patch_and_validate_workflow(
+            raw_wf,
+            {"prompt_text": "== subject ==\nPortrait", "seed": 123456, "loras": {}},
+            catalog={
+                "checkpoints": ["krea2TurboOfficialComfy_krea2TurboMxfp8.safetensors"],
+                "clips": ["qwen3VLInstruct4bHeretic_int8Convrot.safetensors"],
+                "vaes": ["Qwen_Image-VAE.safetensors"],
+                "samplers": ["euler"],
+                "schedulers": ["simple"],
+                "all_live_loras": [],
+                "loras": [],
+            },
+        )
+        self.assertEqual(patched[NODE_KSAMPLER]["inputs"]["seed"], 123456)
+        self.assertEqual(eff["seed"], 123456)
+        self.assertEqual(patched[NODE_CLIP]["inputs"]["clip_name"], "qwen3VLInstruct4bHeretic_int8Convrot.safetensors")
+        self.assertEqual(patched[NODE_VAE]["inputs"]["vae_name"], "Qwen_Image-VAE.safetensors")
+        self.assertTrue(any(w.startswith("clip_resolved:") for w in warns))
+        self.assertTrue(any(w.startswith("vae_resolved:") for w in warns))
+
+        # Backwards compatibility when a legacy workflow DOES contain NODE_SEED ("156")
+        legacy_wf = json.loads(json.dumps(raw_wf))
+        legacy_wf[NODE_SEED] = {"inputs": {"seed": 1}, "class_type": "SeedNode"}
+        patched_legacy, _, _ = patch_and_validate_workflow(legacy_wf, {"prompt_text": "hi", "seed": 99999})
+        self.assertEqual(patched_legacy[NODE_SEED]["inputs"]["seed"], 99999)
+        self.assertEqual(patched_legacy[NODE_KSAMPLER]["inputs"]["seed"], [NODE_SEED, 0])
+
+        # 2. Optional llama.cpp flags stripped cleanly when absent from --help
+        cmd = [
+            "llama-server", "-m", "model.gguf", "--fit-target", "512",
+            "--cache-reuse", "256", "--reasoning-budget", "1536",
+            "--reasoning-budget-message", "Answer now", "--mmproj", "mm.gguf", "--no-mmproj-offload",
+        ]
+        filtered, dropped = filter_unsupported_optional_flags(cmd, {"--mmproj", "--port", "--host"})
+        self.assertEqual(filtered, ["llama-server", "-m", "model.gguf", "--mmproj", "mm.gguf"])
+        self.assertEqual(
+            set(dropped),
+            {"--fit-target", "--cache-reuse", "--reasoning-budget", "--reasoning-budget-message", "--no-mmproj-offload"},
+        )
+
+        # 3. Default runtime settings auto-pair mmproj (no false health-check error) & PATH resolver works
+        import sys
+        base = load_base_runtime_settings()
+        self.assertEqual(base["vlm_mmproj_path"], "")
+        self.assertIsNotNone(resolve_executable_path(sys.executable))
 
 
 if __name__ == "__main__":
