@@ -2854,5 +2854,196 @@ class TestRefinerEngine(unittest.TestCase):
         self.assertIsNotNone(resolve_executable_path(sys.executable))
 
 
+    def test_json_auto_repair_slm_fix_phase_tags_step_resilience_and_resume(self) -> None:
+        from refiner_studio.vlm_client import _extract_json_object_with_repairs, _hoist_misnested_plan_fields
+
+        # 1. Deterministic repair: missing final '}', mismatched ']' vs '}', trailing comma, misnested fields
+        missing_brace = '{"rubric": {"subj": 0.8}, "next_mutation": {"sections": {"subject": "ok"}, "steps": 8}'
+        obj1, w1 = _extract_json_object_with_repairs(missing_brace)
+        self.assertEqual(obj1["rubric"]["subj"], 0.8)
+        self.assertEqual(obj1["next_mutation"]["steps"], 8)
+        self.assertIn("json_repaired:auto_closed_delimiters:}", w1)
+
+        mismatched = '{"detected_tags": ["wrong-subject", "ugly-face"}, "critique": "fix",}'
+        obj2, w2 = _extract_json_object_with_repairs(mismatched)
+        self.assertEqual(obj2["detected_tags"], ["wrong-subject", "ugly-face"])
+        self.assertTrue(any("fixed_mismatched_delimiter" in x for x in w2))
+        self.assertTrue(any("removed_trailing_comma" in x for x in w2))
+
+        misnested_raw = '{"sections": {"subject": "hero", "loras": {"Krea/a.safetensors": 0.7}, "width": 1280, "height": 896, "steps": 8}'
+        obj3, _ = _extract_json_object_with_repairs(misnested_raw)
+        warns3: list[str] = []
+        hoisted_top, clean_sec = _hoist_misnested_plan_fields(obj3, obj3["sections"], warns3)
+        self.assertEqual(clean_sec, {"subject": "hero"})
+        self.assertEqual(hoisted_top["loras"], {"Krea/a.safetensors": 0.7})
+        self.assertEqual(hoisted_top["width"], 1280)
+        self.assertTrue(any("hoisted_misnested_keys_from_sections" in x for x in warns3))
+
+        # Unterminated string must STILL raise JSONDecodeError so truncated output triggers SLM retry
+        with self.assertRaises(json.JSONDecodeError):
+            _extract_json_object_with_repairs('{"sections": {"subject": "truncated mid string')
+
+        # 2. Targeted SLM JSON syntax repair retry on unrepairable non-truncated malformed JSON + phase tagging
+        logged_calls: list[dict[str, object]] = []
+
+        def _log_call(rec: dict[str, object]) -> int:
+            logged_calls.append(rec)
+            return len(logged_calls)
+
+        vlm = VLMClient(call_logger=_log_call)
+        vlm.call_context = {"campaign_id": 99, "wave_index": 5, "lineage_id": "L01", "phase": "phase_a_planner"}
+
+        bad_mid_resp = MagicMock()
+        bad_mid_resp.status_code = 200
+        bad_mid_resp.json.return_value = {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "reasoning_content": "",
+                    "content": '{"rubric": {"subj": 0.8 "comp": 0.7}, "critique": "missing comma", "next_mutation": {"sections": {"subject": "hero"}}}',
+                },
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            "timings": {"predicted_per_second": 80.0},
+        }
+        fixed_resp = MagicMock()
+        fixed_resp.status_code = 200
+        fixed_resp.json.return_value = {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "reasoning_content": "",
+                    "content": '{"rubric": {"subj": 0.8, "comp": 0.7}, "critique": "fixed", "detected_tags": [], "next_mutation": {"sections": {"subject": "hero"}, "loras": {}, "steps": 8, "sampler": "euler", "scheduler": "simple", "mutation_reason": "ok"}}',
+                },
+            }],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 60},
+            "timings": {"predicted_per_second": 82.0},
+        }
+        sent_payloads: list[dict[str, object]] = []
+
+        async def _fake_post(url: str, json: dict[str, object]):
+            sent_payloads.append(json)
+            return bad_mid_resp if len(sent_payloads) == 1 else fixed_resp
+
+        mock_http = AsyncMock()
+        mock_http.post.side_effect = _fake_post
+        mock_ctx = AsyncMock()
+        mock_ctx.__aenter__.return_value = mock_http
+        mock_ctx.__aexit__.return_value = False
+
+        async def _run_phase_a_mutate():
+            with patch("refiner_studio.vlm_client.httpx.AsyncClient", return_value=mock_ctx):
+                return await vlm.critique_and_mutate(
+                    brief="hero portrait",
+                    current_iter={"prompt_text": "== subject ==\nhero", "sections": {"subject": "hero"}, "loras": {}, "width": 1024, "height": 1024, "steps": 8, "sampler": "euler", "scheduler": "simple", "seed": 42},
+                    preview_image_path=None,
+                    catalog={"loras": []},
+                    inner_lr=0.25,
+                    seed_decision_hint="refine",
+                    phase="phase_a_planner",
+                )
+
+        mut_res = asyncio.run(_run_phase_a_mutate())
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertEqual(sent_payloads[1]["temperature"], 0.0)
+        self.assertEqual(sent_payloads[1]["reasoning_budget"], 0)
+        self.assertIn("JSON syntax repair", str(sent_payloads[1]["messages"][0]["content"]))
+        self.assertIn("repaired_via_slm_json_fix", mut_res["_trace"]["parse_warnings"])
+        # Phase MUST be logged as phase_a_planner (NOT phase_c_critic!)
+        self.assertEqual(mut_res["_trace"]["phase"], "phase_a_planner")
+        self.assertTrue(all(c["phase"] == "phase_a_planner" for c in logged_calls))
+
+        # 3. Single-lineage Phase A failure does NOT kill a multi-lineage wave + real Resume restarts failed/stopped campaigns
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app = create_app(db_path=tmp_path / "resilience.sqlite", profiles_dir=tmp_path / "profiles", runs_dir=tmp_path / "runs")
+            db: RefinerDB = app.state.db
+            mgr = app.state.manager
+
+            cid = db.create_campaign({
+                "title": "Step Resilience & Resume Test",
+                "briefs": ["brief alpha", "brief beta"],
+                "wave_size": 2,
+                "max_waves": 1,
+                "target_images": 4,
+                "run_dir": str(tmp_path / "runs" / "resilience_run"),
+                "skip_critic": True,
+            })
+
+            plan_calls = {"n": 0}
+            tiny_png = _make_comfy_png_bytes()
+
+            async def _flaky_plan(*args, **kwargs):
+                plan_calls["n"] += 1
+                if plan_calls["n"] == 1:
+                    raise json.JSONDecodeError("Simulated unrecoverable JSON", "{bad", 1)
+                return {
+                    "sections": {"subject": "survivor lineage"},
+                    "prompt_text": "== subject ==\nsurvivor lineage",
+                    "loras": {},
+                    "width": 1024,
+                    "height": 1024,
+                    "steps": 8,
+                    "sampler": "euler",
+                    "scheduler": "simple",
+                    "rationale": "ok",
+                    "_trace": {"phase": "phase_a_planner"},
+                }
+
+            with (
+                patch.object(app.state.vram, "ensure_embed_server", return_value=False),
+                patch.object(app.state.vram, "ensure_llm_loaded", return_value={"started": True}),
+                patch.object(app.state.vram, "release_vlm_vram", return_value={"unloaded": True}),
+                patch.object(app.state.vram, "release_comfy_vram", return_value={"freed": True}),
+                patch("refiner_studio.campaign_runner.VLMClient.embed_text", new=AsyncMock(return_value=None)),
+                patch("refiner_studio.campaign_runner.VLMClient.plan_initial_config", new=AsyncMock(side_effect=_flaky_plan)),
+                patch("refiner_studio.campaign_runner.ComfyUIClient.execute_workflow", new=AsyncMock(return_value=(tiny_png, {"prompt_id": "p1"}))),
+                patch("refiner_studio.campaign_runner.build_merged_catalog", return_value={"loras": [], "checkpoints": []}),
+            ):
+                asyncio.run(mgr._run_campaign(cid))
+
+            # Lineage 1 failed Phase A, Lineage 2 succeeded -> campaign did NOT die with status='error'
+            camp_after = db.get_campaign(cid)
+            self.assertEqual(camp_after["status"], "completed")
+            iters_after = db.list_iterations(campaign_id=cid)
+            self.assertEqual(len(iters_after), 1)
+            jobs_after = db.list_campaign_jobs(cid)
+            plan_jobs = [j for j in jobs_after if j["phase"] == "phase_a_plan"]
+            render_jobs = [j for j in jobs_after if j["phase"] == "phase_b_render"]
+            self.assertEqual([j["status"] for j in plan_jobs], ["failed", "done"])
+            self.assertEqual([j["status"] for j in render_jobs], ["skipped", "done"])
+
+            # Now mark campaign as error (1/4 rendered) and verify POST /api/campaigns/{cid}/resume actually restarts it
+            db.update_campaign(cid, status="error", status_detail="Failed", last_error="simulated crash")
+            client = TestClient(app)
+
+            started_calls: list[dict[str, object]] = []
+
+            def _fake_start(campaign_id: int, round_tasks=None, **kwargs):
+                started_calls.append({"campaign_id": campaign_id, "round_tasks": round_tasks, **kwargs})
+
+            with patch.object(mgr, "start_campaign_background", side_effect=_fake_start):
+                r_res = client.post(f"/api/campaigns/{cid}/resume")
+                self.assertEqual(r_res.status_code, 200)
+                body = r_res.json()
+                self.assertEqual(body["action"], "restarted")
+                self.assertEqual(body["wave_index"], 2)
+                self.assertEqual(body["rendered_count"], 1)
+                self.assertEqual(body["target_images"], 4)
+                self.assertEqual(len(started_calls), 1)
+                self.assertEqual(started_calls[0]["start_wave_index"], 2)
+                self.assertEqual(started_calls[0]["initial_rendered_total"], 1)
+                self.assertEqual(len(started_calls[0]["round_tasks"]), 2)
+
+            # Pausing a non-live campaign returns 409 instead of corrupting DB status
+            p_res = client.post(f"/api/campaigns/{cid}/pause")
+            self.assertEqual(p_res.status_code, 409)
+
+            # Resuming a campaign that already hit target_images returns 400
+            db.update_campaign(cid, target_images=1, status="error")
+            r_done = client.post(f"/api/campaigns/{cid}/resume")
+            self.assertEqual(r_done.status_code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

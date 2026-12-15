@@ -1224,13 +1224,151 @@ class CampaignManager:
         )
         self._tasks[campaign_id] = task
 
-    def pause_campaign(self, campaign_id: int) -> None:
+    def pause_campaign(self, campaign_id: int) -> dict[str, Any]:
+        task = self._tasks.get(campaign_id)
+        if task is None or task.done():
+            raise RuntimeError(f"Campaign #{campaign_id} is not currently running live.")
         self._paused.add(campaign_id)
-        self.db.update_campaign(campaign_id, status="paused")
+        self.db.update_campaign(campaign_id, status="paused", status_detail="Paused by user")
+        return {"status": "paused", "campaign_id": campaign_id, "action": "paused"}
 
-    def resume_campaign(self, campaign_id: int) -> None:
-        self._paused.discard(campaign_id)
-        self.db.update_campaign(campaign_id, status="running")
+    def _build_resume_tasks(self, camp: dict[str, Any], existing_iters: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """Reconstruct active lineage tasks from persisted SQLite iterations to resume a stopped/failed campaign."""
+        if not existing_iters:
+            return None
+        hp = self.db.get_hyperparams()
+        wave_size = max(1, int(camp.get("wave_size") or 1))
+        briefs = camp.get("briefs") or ["A photorealistic studio portrait."]
+
+        # Group by lineage_id and keep the latest iteration per lineage (list_iterations is newest-first by id)
+        latest_by_lin: dict[str, dict[str, Any]] = {}
+        for it in existing_iters:
+            lid = str(it.get("lineage_id") or "")
+            if not lid:
+                continue
+            prev = latest_by_lin.get(lid)
+            if prev is None or (int(it.get("iter_index") or 0), int(it.get("id") or 0)) > (
+                int(prev.get("iter_index") or 0),
+                int(prev.get("id") or 0),
+            ):
+                latest_by_lin[lid] = it
+
+        # Prefer lineages that have not already stopped as winners, ordered by most recent activity
+        ordered_lins = sorted(
+            latest_by_lin.values(),
+            key=lambda it: (
+                0 if ((it.get("raw_trace") or {}).get("policy_decision") or {}).get("action") not in ("stop_winner", "stop_budget_or_patience") else 1,
+                -int(it.get("id") or 0),
+            ),
+        )
+        chosen = ordered_lins[:wave_size]
+        tasks: list[dict[str, Any]] = []
+        for it in chosen:
+            policy = (it.get("raw_trace") or {}).get("policy_decision") or {}
+            seed_locked = bool(policy.get("seed_locked_next", it.get("seed_locked")))
+            tasks.append({
+                "kind": "resume_lineage",
+                "parent_iter_id": int(it["id"]),
+                "lineage_id": str(it["lineage_id"]),
+                "iter_index": int(it.get("iter_index") or 1) + 1,
+                "brief": it.get("brief") or briefs[0],
+                "brief_domain": it.get("brief_domain") or camp.get("brief_domain", "general"),
+                "seed": int(it.get("seed") or random.randint(1, 2**50 - 1)),
+                "seed_locked": seed_locked,
+                "lock_reason": str(policy.get("lock_reason") or "resumed_from_checkpoint"),
+                "inner_lr": float(policy.get("inner_lr") or it.get("inner_lr") or hp["inner_lr_max"]),
+                "human_tags": list(it.get("tags") or []),
+                "human_notes": str(it.get("human_notes") or ""),
+            })
+
+        # Pad any remaining wave slots with fresh lineages if fewer than wave_size lineages rendered so far
+        cid = int(camp["id"])
+        pad_idx = len(tasks)
+        while len(tasks) < wave_size:
+            br = briefs[pad_idx % len(briefs)]
+            tasks.append({
+                "kind": "resume_fresh",
+                "parent_iter_id": None,
+                "lineage_id": f"c{cid}_L{pad_idx + 1:02d}_res{random.randint(100, 999)}",
+                "iter_index": 1,
+                "brief": br,
+                "brief_domain": camp.get("brief_domain", "general"),
+                "seed": random.randint(1, 2**50 - 1),
+                "seed_locked": False,
+                "lock_reason": "resumed_fresh",
+                "inner_lr": hp["inner_lr_max"],
+                "human_tags": [],
+                "human_notes": "",
+            })
+            pad_idx += 1
+        return tasks
+
+    def resume_campaign(self, campaign_id: int) -> dict[str, Any]:
+        """Unpause a live paused campaign OR restart a failed/cancelled/stale campaign from its last persisted state."""
+        task = self._tasks.get(campaign_id)
+        if task is not None and not task.done():
+            if campaign_id in self._paused:
+                self._paused.discard(campaign_id)
+                self.db.update_campaign(campaign_id, status="running", status_detail="Resumed by user", last_error="")
+                return {"status": "running", "campaign_id": campaign_id, "action": "unpaused"}
+            return {"status": "running", "campaign_id": campaign_id, "action": "already_running"}
+
+        camp = self.db.get_campaign(campaign_id)
+        if not camp:
+            raise KeyError(f"Campaign #{campaign_id} not found")
+        if camp.get("mode") == "training_import":
+            raise ValueError("Training import campaigns cannot be resumed; run Train Import again (existing PNGs are skipped automatically).")
+
+        other = [cid for cid in self.get_active_campaign_ids() if cid != campaign_id]
+        if other:
+            raise RuntimeError(f"Campaign #{other[0]} is already running. Stop it before resuming Campaign #{campaign_id}.")
+
+        existing_iters = self.db.list_iterations(campaign_id=campaign_id, limit=1000)
+        rendered_count = len(existing_iters)
+        target_images = max(1, int(camp.get("target_images") or 1))
+        if rendered_count >= target_images:
+            if camp.get("status") in ("running", "paused", "queued"):
+                self.db.update_campaign(
+                    campaign_id,
+                    status="completed",
+                    status_detail=f"Finished ({rendered_count} images rendered)",
+                )
+            raise ValueError(
+                f"Campaign #{campaign_id} already reached its target ({rendered_count}/{target_images} images). "
+                "Use 'Extend Same Campaign' to add more waves."
+            )
+
+        wave_size = max(1, int(camp.get("wave_size") or 1))
+        remaining_imgs = target_images - rendered_count
+        rem_waves = max(1, math.ceil(remaining_imgs / wave_size))
+        next_wave_idx = max(self.db.get_max_wave_index(campaign_id), 0) + 1
+        new_max_waves = max(int(camp.get("max_waves") or 1), next_wave_idx + rem_waves - 1)
+        round_tasks = self._build_resume_tasks(camp, existing_iters)
+        status_msg = f"Resuming from Wave {next_wave_idx} ({rendered_count}/{target_images} rendered)"
+
+        self.db.update_campaign(
+            campaign_id,
+            max_waves=new_max_waves,
+            status="queued",
+            status_detail=status_msg,
+            last_error="",
+        )
+        self.start_campaign_background(
+            campaign_id,
+            round_tasks=round_tasks,
+            start_wave_index=next_wave_idx,
+            run_wave_count=rem_waves,
+            initial_rendered_total=rendered_count,
+        )
+        return {
+            "status": "running",
+            "campaign_id": campaign_id,
+            "action": "restarted",
+            "wave_index": next_wave_idx,
+            "rendered_count": rendered_count,
+            "target_images": target_images,
+            "remaining_waves": rem_waves,
+        }
 
     def cancel_campaign(self, campaign_id: int) -> None:
         self._cancelled.add(campaign_id)
@@ -1843,13 +1981,16 @@ class CampaignManager:
                 if campaign_id in self._cancelled:
                     break
 
-                planned_batch: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes | None, dict[str, Any], dict[str, Any], int | None]] = []
+                planned_batch: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes | None, dict[str, Any], dict[str, Any], int | None, int, int | None]] = []
                 nudge_notes = " | ".join(self._nudges.pop(campaign_id, []))
+                last_plan_exc: Exception | None = None
 
                 for plan_idx, ln in enumerate(active_lins, start=1):
                     if campaign_id in self._cancelled:
                         break
                     p_job_id = plan_job_ids[plan_idx - 1]
+                    r_job_id_bound = render_job_ids[plan_idx - 1]
+                    s_job_id_bound = score_job_ids[plan_idx - 1] if (not skip_critic and plan_idx - 1 < len(score_job_ids)) else None
                     t_plan0 = time.monotonic()
                     await _job_start(p_job_id, f"Planning {ln['lineage_id']}")
                     vlm.call_context = {
@@ -1872,176 +2013,210 @@ class CampaignManager:
                     )
                     await self.bus.publish("wave_phase", {"campaign_id": campaign_id, "wave_index": wave_idx, "phase": f"phase_a_plan ({plan_idx}/{len(active_lins)})", "count": len(active_lins)})
 
-                    phase_a_trace: dict[str, Any] = {}
-                    # Section 21: If a live steering nudge arrived, bypass stale pre-computed next_plan so the nudge is applied!
-                    if ln.get("next_plan") is not None and not nudge_notes:
-                        plan = dict(ln["next_plan"])
-                        retrieval_audit = {"reused_from_phase_c": True}
-                        phase_a_trace = {
-                            "phase": "phase_a_reused_from_prev_phase_c",
-                            "model": phase_a_name,
-                            "prompt_text": plan.get("prompt_text", ""),
-                            "sections": plan.get("sections") or {},
-                            "loras": plan.get("loras") or {},
-                            "mutation_reason": plan.get("mutation_reason", ""),
-                        }
-                        emb_blob = await vlm.embed_text(plan["prompt_text"], is_query=False)
-                    elif ln.get("parent_iter_id") is not None:
-                        parent = self.db.get_iteration(int(ln["parent_iter_id"]))
-                        if parent:
-                            p_thumb = parent.get("thumb_path") or parent.get("image_path") or ""
-                            preview_p = p_thumb if (p_thumb and Path(p_thumb).is_file()) else None
-                            combined_notes = " | ".join(
-                                x for x in (str(ln.get("human_notes") or "").strip(), nudge_notes) if x
-                            )
-                            seed_mode_lbl = "LOCKED SEED surgical refinement" if ln.get("seed_locked") else "UNLOCKED SEED creative pivot"
-                            resolved_inject = resolve_human_lora_directives(ln.get("inject_loras"), catalog=catalog)
-                            mut_res = await vlm.critique_and_mutate(
-                                brief=ln["brief"],
-                                current_iter=parent,
-                                preview_image_path=preview_p,
-                                catalog=catalog,
-                                inner_lr=ln["inner_lr"],
-                                seed_decision_hint=f"{seed_mode_lbl} ({ln['lock_reason']}). {combined_notes}".strip(),
-                                human_tags=ln["human_tags"],
-                                human_notes=combined_notes,
-                                keep_sections=ln.get("keep_sections") or None,
-                                change_sections=ln.get("change_sections") or None,
-                                inject_loras=resolved_inject or None,
-                                brief_constraints=brief_constraints,
-                            )
-                            phase_a_trace = mut_res.pop("_trace", None) or {}
-                            plan, rep_notes = enforce_mutation_guardrails(
-                                parent_iter=parent,
-                                proposed_mutation=mut_res["next_mutation"],
-                                inner_lr=ln["inner_lr"],
-                                seed_locked=bool(ln.get("seed_locked")),
-                                catalog_specs=self.get_catalog_specs_map(catalog),
-                                detected_tags=ln.get("human_tags") or [],
-                                guardrails=camp.get("mutation_guardrails") or {},
-                                keep_sections=ln.get("keep_sections") or None,
-                                change_sections=ln.get("change_sections") or None,
-                                inject_loras=resolved_inject or None,
-                                brief_constraints=brief_constraints,
-                            )
-                            plan["_guardrail_notes"] = rep_notes
-                            plan["width"] = parent["width"]
-                            plan["height"] = parent["height"]
-                            retrieval_audit = {
-                                "repair_from_parent": parent["id"],
-                                "tags": ln["human_tags"],
-                                "nudge_override": bool(nudge_notes),
-                                "keep_sections": ln.get("keep_sections") or [],
-                                "change_sections": ln.get("change_sections") or [],
-                                "inject_loras": resolved_inject,
+                    try:
+                        phase_a_trace: dict[str, Any] = {}
+                        # Section 21: If a live steering nudge arrived, bypass stale pre-computed next_plan so the nudge is applied!
+                        if ln.get("next_plan") is not None and not nudge_notes:
+                            plan = dict(ln["next_plan"])
+                            retrieval_audit = {"reused_from_phase_c": True}
+                            phase_a_trace = {
+                                "phase": "phase_a_reused_from_prev_phase_c",
+                                "model": phase_a_name,
+                                "prompt_text": plan.get("prompt_text", ""),
+                                "sections": plan.get("sections") or {},
+                                "loras": plan.get("loras") or {},
+                                "mutation_reason": plan.get("mutation_reason", ""),
                             }
+                            emb_blob = await vlm.embed_text(plan["prompt_text"], is_query=False)
+                        elif ln.get("parent_iter_id") is not None:
+                            parent = self.db.get_iteration(int(ln["parent_iter_id"]))
+                            if parent:
+                                p_thumb = parent.get("thumb_path") or parent.get("image_path") or ""
+                                preview_p = p_thumb if (p_thumb and Path(p_thumb).is_file()) else None
+                                combined_notes = " | ".join(
+                                    x for x in (str(ln.get("human_notes") or "").strip(), nudge_notes) if x
+                                )
+                                seed_mode_lbl = "LOCKED SEED surgical refinement" if ln.get("seed_locked") else "UNLOCKED SEED creative pivot"
+                                resolved_inject = resolve_human_lora_directives(ln.get("inject_loras"), catalog=catalog)
+                                mut_res = await vlm.critique_and_mutate(
+                                    brief=ln["brief"],
+                                    current_iter=parent,
+                                    preview_image_path=preview_p,
+                                    catalog=catalog,
+                                    inner_lr=ln["inner_lr"],
+                                    seed_decision_hint=f"{seed_mode_lbl} ({ln['lock_reason']}). {combined_notes}".strip(),
+                                    human_tags=ln["human_tags"],
+                                    human_notes=combined_notes,
+                                    keep_sections=ln.get("keep_sections") or None,
+                                    change_sections=ln.get("change_sections") or None,
+                                    inject_loras=resolved_inject or None,
+                                    brief_constraints=brief_constraints,
+                                    phase="phase_a_planner",
+                                )
+                                phase_a_trace = mut_res.pop("_trace", None) or {}
+                                plan, rep_notes = enforce_mutation_guardrails(
+                                    parent_iter=parent,
+                                    proposed_mutation=mut_res["next_mutation"],
+                                    inner_lr=ln["inner_lr"],
+                                    seed_locked=bool(ln.get("seed_locked")),
+                                    catalog_specs=self.get_catalog_specs_map(catalog),
+                                    detected_tags=ln.get("human_tags") or [],
+                                    guardrails=camp.get("mutation_guardrails") or {},
+                                    keep_sections=ln.get("keep_sections") or None,
+                                    change_sections=ln.get("change_sections") or None,
+                                    inject_loras=resolved_inject or None,
+                                    brief_constraints=brief_constraints,
+                                )
+                                plan["_guardrail_notes"] = rep_notes
+                                plan["width"] = parent["width"]
+                                plan["height"] = parent["height"]
+                                retrieval_audit = {
+                                    "repair_from_parent": parent["id"],
+                                    "tags": ln["human_tags"],
+                                    "nudge_override": bool(nudge_notes),
+                                    "keep_sections": ln.get("keep_sections") or [],
+                                    "change_sections": ln.get("change_sections") or [],
+                                    "inject_loras": resolved_inject,
+                                }
+                            else:
+                                plan = {
+                                    "sections": (parent or {}).get("sections") or {},
+                                    "prompt_text": (parent or {}).get("prompt_text") or ln["brief"],
+                                    "loras": (parent or {}).get("loras") or {},
+                                    "width": (parent or {}).get("width", 1536),
+                                    "height": (parent or {}).get("height", 1024),
+                                    "steps": (parent or {}).get("steps", 8),
+                                    "sampler": (parent or {}).get("sampler", "euler"),
+                                    "scheduler": (parent or {}).get("scheduler", "simple"),
+                                }
+                                retrieval_audit = {"repair_fallback": True}
+                                phase_a_trace = {"phase": "phase_a_repair_fallback", "parent_iter_id": ln.get("parent_iter_id")}
+                            emb_blob = await vlm.embed_text(plan["prompt_text"], is_query=False)
                         else:
-                            plan = {
-                                "sections": (parent or {}).get("sections") or {},
-                                "prompt_text": (parent or {}).get("prompt_text") or ln["brief"],
-                                "loras": (parent or {}).get("loras") or {},
-                                "width": (parent or {}).get("width", 1536),
-                                "height": (parent or {}).get("height", 1024),
-                                "steps": (parent or {}).get("steps", 8),
-                                "sampler": (parent or {}).get("sampler", "euler"),
-                                "scheduler": (parent or {}).get("scheduler", "simple"),
-                            }
-                            retrieval_audit = {"repair_fallback": True}
-                            phase_a_trace = {"phase": "phase_a_repair_fallback", "parent_iter_id": ln.get("parent_iter_id")}
-                        emb_blob = await vlm.embed_text(plan["prompt_text"], is_query=False)
-                    else:
-                        # Eq 5 Hybrid Retrieval (FTS5 BM25 + Nomic vector)
-                        lex_hits = self.db.search_fts_bm25(ln["brief"], limit=50)
-                        lex_ranks = {rid: idx + 1 for idx, (rid, _) in enumerate(lex_hits)}
-                        q_blob = await vlm.embed_text(ln["brief"], is_query=True)
-                        pool = self.db.list_iterations(include_blob=True, limit=400)
-                        bundle = retrieve_exemplars_and_fixes(
-                            query_lex_ranks=lex_ranks,
-                            query_vec=q_blob,
-                            pool=pool,
-                            target_checkpoint=camp.get("checkpoint", ""),
-                            target_loras=camp.get("pinned_loras") or [],
-                            embedding_model=self.settings["embed_model"],
-                            w_lex=hp["rrf_w_lex"],
-                            w_sem=hp["rrf_w_sem"],
-                            k_rrf=hp["rrf_k"],
-                            beta1=hp["rerank_beta1"],
-                            beta2=hp["rerank_beta2"],
-                            eta_ver=hp["version_decay_eta"],
-                            mmr_mu=hp["mmr_mu"],
-                            q_pos=hp["retrieval_q_pos"],
-                            q_explore=hp["retrieval_q_explore"],
-                            q_anti=hp["retrieval_q_anti"],
-                            fix_pair_min_delta=hp["fix_pair_min_delta"],
-                            sigma_u=sigma_u,
-                        )
-                        plan = await vlm.plan_initial_config(
-                            brief=ln["brief"],
-                            brief_domain=ln["brief_domain"],
+                            # Eq 5 Hybrid Retrieval (FTS5 BM25 + Nomic vector)
+                            lex_hits = self.db.search_fts_bm25(ln["brief"], limit=50)
+                            lex_ranks = {rid: idx + 1 for idx, (rid, _) in enumerate(lex_hits)}
+                            q_blob = await vlm.embed_text(ln["brief"], is_query=True)
+                            pool = self.db.list_iterations(include_blob=True, limit=400)
+                            bundle = retrieve_exemplars_and_fixes(
+                                query_lex_ranks=lex_ranks,
+                                query_vec=q_blob,
+                                pool=pool,
+                                target_checkpoint=camp.get("checkpoint", ""),
+                                target_loras=camp.get("pinned_loras") or [],
+                                embedding_model=self.settings["embed_model"],
+                                w_lex=hp["rrf_w_lex"],
+                                w_sem=hp["rrf_w_sem"],
+                                k_rrf=hp["rrf_k"],
+                                beta1=hp["rerank_beta1"],
+                                beta2=hp["rerank_beta2"],
+                                eta_ver=hp["version_decay_eta"],
+                                mmr_mu=hp["mmr_mu"],
+                                q_pos=hp["retrieval_q_pos"],
+                                q_explore=hp["retrieval_q_explore"],
+                                q_anti=hp["retrieval_q_anti"],
+                                fix_pair_min_delta=hp["fix_pair_min_delta"],
+                                sigma_u=sigma_u,
+                            )
+                            plan = await vlm.plan_initial_config(
+                                brief=ln["brief"],
+                                brief_domain=ln["brief_domain"],
+                                catalog=catalog,
+                                retrieval_bundle=bundle.to_dict(),
+                                pinned_loras=camp.get("pinned_loras") or [],
+                                banned_loras=camp.get("banned_loras") or [],
+                                variation_hint=nudge_notes or f"Wave {wave_idx} candidate {ln['short_id']}",
+                                reference_image_path=camp.get("reference_image_path") or None,
+                                brief_constraints=brief_constraints,
+                                phase="phase_a_planner",
+                            )
+                            phase_a_trace = plan.pop("_trace", None) or {}
+                            retrieval_audit = bundle.to_dict()
+                            emb_blob = await vlm.embed_text(plan["prompt_text"], is_query=False)
+
+                        plan["checkpoint"] = camp.get("checkpoint") or ""
+                        plan["seed"] = ln["seed_override"] if (ln["seed_locked"] and ln["seed_override"] is not None) else random.randint(1, 2**50 - 1)
+                        mg_notes = list(plan.pop("_guardrail_notes", None) or [])
+                        mg_reason = str(plan.get("mutation_reason") or "")
+                        patched_graph, eff_params, warnings = patch_and_validate_workflow(
+                            base_graph,
+                            plan,
                             catalog=catalog,
-                            retrieval_bundle=bundle.to_dict(),
                             pinned_loras=camp.get("pinned_loras") or [],
                             banned_loras=camp.get("banned_loras") or [],
-                            variation_hint=nudge_notes or f"Wave {wave_idx} candidate {ln['short_id']}",
-                            reference_image_path=camp.get("reference_image_path") or None,
-                            brief_constraints=brief_constraints,
                         )
-                        phase_a_trace = plan.pop("_trace", None) or {}
-                        retrieval_audit = bundle.to_dict()
-                        emb_blob = await vlm.embed_text(plan["prompt_text"], is_query=False)
+                        plan_elapsed = round(time.monotonic() - t_plan0, 2)
+                        self._phase_timings[campaign_id]["phase_a"].append(plan_elapsed)
 
-                    plan["checkpoint"] = camp.get("checkpoint") or ""
-                    plan["seed"] = ln["seed_override"] if (ln["seed_locked"] and ln["seed_override"] is not None) else random.randint(1, 2**50 - 1)
-                    mg_notes = list(plan.pop("_guardrail_notes", None) or [])
-                    mg_reason = str(plan.get("mutation_reason") or "")
-                    patched_graph, eff_params, warnings = patch_and_validate_workflow(
-                        base_graph,
-                        plan,
-                        catalog=catalog,
-                        pinned_loras=camp.get("pinned_loras") or [],
-                        banned_loras=camp.get("banned_loras") or [],
-                    )
-                    plan_elapsed = round(time.monotonic() - t_plan0, 2)
-                    self._phase_timings[campaign_id]["phase_a"].append(plan_elapsed)
-
-                    raw_trace_obj: dict[str, Any] = {
-                        "trace_key": f"w{wave_idx}_{ln['lineage_id']}_i{ln['iter_index']}",
-                        "wave_index": wave_idx,
-                        "lineage_id": ln["lineage_id"],
-                        "iter_index": ln["iter_index"],
-                        "phase_a_planner": phase_a_trace,
-                        "mutation_guardrails_applied": {
-                            "mutation_reason": mg_reason,
-                            "notes": mg_notes,
-                        },
-                        "workflow_patcher": {
-                            "warnings": warnings,
-                            "effective_params": eff_params,
-                            "patched_graph": patched_graph,
-                        },
-                        "phase_b_comfy": {},
-                        "phase_c_critic": {},
-                    }
-                    self._upsert_live_trace(campaign_id, raw_trace_obj["trace_key"], raw_trace_obj)
-                    await self.bus.publish("raw_trace_update", {"campaign_id": campaign_id, "trace_key": raw_trace_obj["trace_key"], "phase": "phase_a"})
-                    await self._set_live_state(campaign_id, wave_planned=plan_idx)
-                    await self._log_activity(
-                        campaign_id,
-                        f"Wave {wave_idx}: Planned {plan_idx}/{len(active_lins)} ({ln['lineage_id']}) in {plan_elapsed:.1f}s"
-                        + (f" [{len(warnings)} patcher warnings]" if warnings else ""),
-                        phase="phase_a_plan",
-                    )
-                    phase_a_call_id = phase_a_trace.get("llm_call_id")
-                    await _job_done(
-                        p_job_id,
-                        t_plan0,
-                        llm_call_id=phase_a_call_id,
-                        detail=f"Planned {len(eff_params.get('loras') or {})} LoRAs" + (f" ({len(warnings)} warn)" if warnings else ""),
-                    )
-                    planned_batch.append((ln, patched_graph, {**eff_params, "sections": plan.get("sections") or {}, "warnings": warnings}, emb_blob, retrieval_audit, raw_trace_obj, phase_a_call_id))
+                        raw_trace_obj: dict[str, Any] = {
+                            "trace_key": f"w{wave_idx}_{ln['lineage_id']}_i{ln['iter_index']}",
+                            "wave_index": wave_idx,
+                            "lineage_id": ln["lineage_id"],
+                            "iter_index": ln["iter_index"],
+                            "phase_a_planner": phase_a_trace,
+                            "mutation_guardrails_applied": {
+                                "mutation_reason": mg_reason,
+                                "notes": mg_notes,
+                            },
+                            "workflow_patcher": {
+                                "warnings": warnings,
+                                "effective_params": eff_params,
+                                "patched_graph": patched_graph,
+                            },
+                            "phase_b_comfy": {},
+                            "phase_c_critic": {},
+                        }
+                        self._upsert_live_trace(campaign_id, raw_trace_obj["trace_key"], raw_trace_obj)
+                        await self.bus.publish("raw_trace_update", {"campaign_id": campaign_id, "trace_key": raw_trace_obj["trace_key"], "phase": "phase_a"})
+                        await self._set_live_state(campaign_id, wave_planned=plan_idx)
+                        await self._log_activity(
+                            campaign_id,
+                            f"Wave {wave_idx}: Planned {plan_idx}/{len(active_lins)} ({ln['lineage_id']}) in {plan_elapsed:.1f}s"
+                            + (f" [{len(warnings)} patcher warnings]" if warnings else ""),
+                            phase="phase_a_plan",
+                        )
+                        phase_a_call_id = phase_a_trace.get("llm_call_id")
+                        await _job_done(
+                            p_job_id,
+                            t_plan0,
+                            llm_call_id=phase_a_call_id,
+                            detail=f"Planned {len(eff_params.get('loras') or {})} LoRAs" + (f" ({len(warnings)} warn)" if warnings else ""),
+                        )
+                        planned_batch.append((ln, patched_graph, {**eff_params, "sections": plan.get("sections") or {}, "warnings": warnings}, emb_blob, retrieval_audit, raw_trace_obj, phase_a_call_id, r_job_id_bound, s_job_id_bound))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as step_exc:
+                        last_plan_exc = step_exc
+                        step_err = f"{type(step_exc).__name__}: {step_exc}"
+                        step_call_id = getattr(step_exc, "llm_call_id", None)
+                        step_dur = round(time.monotonic() - t_plan0, 2)
+                        upd_fail: dict[str, Any] = {
+                            "status": "failed",
+                            "finished_at": utc_now_iso(),
+                            "duration_sec": step_dur,
+                            "detail": "Plan failed after retries (skipping this lineage for this wave)",
+                            "error_text": step_err[:500],
+                        }
+                        if step_call_id is not None:
+                            upd_fail["llm_call_id"] = step_call_id
+                        self.db.update_campaign_job(p_job_id, **upd_fail)
+                        self.db.update_campaign_job(r_job_id_bound, status="skipped", finished_at=utc_now_iso(), detail="Skipped: Phase A plan failed")
+                        if s_job_id_bound is not None:
+                            self.db.update_campaign_job(s_job_id_bound, status="skipped", finished_at=utc_now_iso(), detail="Skipped: Phase A plan failed")
+                        if active_job_id == p_job_id:
+                            active_job_id = None
+                        await self.bus.publish("job_update", {"campaign_id": campaign_id, "job_id": p_job_id, "status": "failed"})
+                        await self._log_activity(
+                            campaign_id,
+                            f"Wave {wave_idx}: Plan {plan_idx}/{len(active_lins)} ({ln['lineage_id']}) failed ({step_err[:160]}) — continuing remaining lineages",
+                            phase="phase_a_plan",
+                            level="warn",
+                        )
 
                 if campaign_id in self._cancelled:
                     break
+                if not planned_batch and last_plan_exc is not None:
+                    raise last_plan_exc
 
                 # Unload VLM ONCE before Phase B
                 t_swap_ab = time.monotonic()
@@ -2062,11 +2237,11 @@ class CampaignManager:
                 await self._log_activity(campaign_id, f"Wave {wave_idx}: Released LLM VRAM, starting Phase B ComfyUI renders ({len(planned_batch)} imgs)", phase="phase_b_render")
 
                 # --- PHASE B: ComfyUI Warm Once — Render all B images sequentially ---
-                rendered_batch: list[tuple[dict[str, Any], int, Path, Path, dict[str, Any]]] = []
-                for idx_b, (ln, graph, eff_params, emb_blob, retrieval_audit, raw_trace_obj, phase_a_call_id) in enumerate(planned_batch, start=1):
+                rendered_batch: list[tuple[dict[str, Any], int, Path, Path, dict[str, Any], int | None]] = []
+                last_render_exc: Exception | None = None
+                for idx_b, (ln, graph, eff_params, emb_blob, retrieval_audit, raw_trace_obj, phase_a_call_id, r_job_id, s_job_id_bound) in enumerate(planned_batch, start=1):
                     if campaign_id in self._cancelled:
                         break
-                    r_job_id = render_job_ids[idx_b - 1]
                     t_ren0 = time.monotonic()
                     await _job_start(r_job_id, f"ComfyUI {eff_params['width']}x{eff_params['height']}")
                     self.db.update_campaign(campaign_id, status_detail=f"Wave {wave_idx}: Phase B ComfyUI rendering {idx_b}/{len(planned_batch)} ({ln['lineage_id']})")
@@ -2099,83 +2274,110 @@ class CampaignManager:
                             },
                         )
 
-                    png_bytes, comfy_meta = await comfy.execute_workflow(graph, progress_cb=_on_step)
-                    ren_elapsed = round(time.monotonic() - t_ren0, 2)
-                    self._phase_timings[campaign_id]["phase_b"].append(ren_elapsed)
-                    raw_trace_obj["phase_b_comfy"] = {
-                        **(comfy_meta or {}),
-                        "render_elapsed_sec": ren_elapsed,
-                    }
+                    try:
+                        png_bytes, comfy_meta = await comfy.execute_workflow(graph, progress_cb=_on_step)
+                        ren_elapsed = round(time.monotonic() - t_ren0, 2)
+                        self._phase_timings[campaign_id]["phase_b"].append(ren_elapsed)
+                        raw_trace_obj["phase_b_comfy"] = {
+                            **(comfy_meta or {}),
+                            "render_elapsed_sec": ren_elapsed,
+                        }
 
-                    prov = {
-                        "campaign_id": campaign_id,
-                        "wave_index": wave_idx,
-                        "lineage_id": ln["lineage_id"],
-                        "iter_index": ln["iter_index"],
-                        "parent_iter_id": ln.get("parent_iter_id"),
-                        "brief": ln["brief"],
-                        "brief_domain": ln["brief_domain"],
-                        **eff_params,
-                        "seed_locked": ln["seed_locked"],
-                        "lock_reason": ln["lock_reason"],
-                        "inner_lr": ln["inner_lr"],
-                    }
-                    png_path, thumb_path, _ = save_iteration_artifacts(
-                        run_dir=run_dir,
-                        png_bytes=png_bytes,
-                        provenance=prov,
-                        wave_index=wave_idx,
-                        lineage_short=ln["short_id"],
-                        iter_index=ln["iter_index"],
-                        seed_locked=ln["seed_locked"],
-                    )
-                    iter_id = self.db.insert_iteration({
-                        "campaign_id": campaign_id,
-                        "wave_id": wave_id,
-                        "lineage_id": ln["lineage_id"],
-                        "iter_index": ln["iter_index"],
-                        "parent_iter_id": ln.get("parent_iter_id"),
-                        "brief": ln["brief"],
-                        "brief_domain": ln["brief_domain"],
-                        "prompt_text": eff_params["prompt_text"],
-                        "sections": eff_params.get("sections") or {},
-                        "checkpoint": eff_params["checkpoint"],
-                        "loras": eff_params["loras"],
-                        "width": eff_params["width"],
-                        "height": eff_params["height"],
-                        "steps": eff_params["steps"],
-                        "cfg": eff_params["cfg"],
-                        "sampler": eff_params["sampler"],
-                        "scheduler": eff_params["scheduler"],
-                        "seed": eff_params["seed"],
-                        "seed_locked": ln["seed_locked"],
-                        "lock_reason": ln["lock_reason"],
-                        "inner_lr": ln["inner_lr"],
-                        "image_path": str(png_path),
-                        "thumb_path": str(thumb_path),
-                        "vlm_model": vlm.vlm_model,
-                        "needs_audit": 1 if random.random() < 0.05 else 0,
-                        "retrieval_audit": retrieval_audit,
-                        "raw_trace": raw_trace_obj,
-                        "embedding_blob": emb_blob,
-                        "embedding_model": self.settings["embed_model"] if emb_blob else "",
-                        "embedding_dim": (len(emb_blob) // 4) if emb_blob else 0,
-                    })
-                    raw_trace_obj["iter_id"] = iter_id
-                    if phase_a_call_id is not None:
-                        self.db.link_llm_call_iteration(phase_a_call_id, iter_id)
-                    save_iteration_trace(png_path, raw_trace_obj)
-                    self._upsert_live_trace(campaign_id, raw_trace_obj["trace_key"], raw_trace_obj)
+                        prov = {
+                            "campaign_id": campaign_id,
+                            "wave_index": wave_idx,
+                            "lineage_id": ln["lineage_id"],
+                            "iter_index": ln["iter_index"],
+                            "parent_iter_id": ln.get("parent_iter_id"),
+                            "brief": ln["brief"],
+                            "brief_domain": ln["brief_domain"],
+                            **eff_params,
+                            "seed_locked": ln["seed_locked"],
+                            "lock_reason": ln["lock_reason"],
+                            "inner_lr": ln["inner_lr"],
+                        }
+                        png_path, thumb_path, _ = save_iteration_artifacts(
+                            run_dir=run_dir,
+                            png_bytes=png_bytes,
+                            provenance=prov,
+                            wave_index=wave_idx,
+                            lineage_short=ln["short_id"],
+                            iter_index=ln["iter_index"],
+                            seed_locked=ln["seed_locked"],
+                        )
+                        iter_id = self.db.insert_iteration({
+                            "campaign_id": campaign_id,
+                            "wave_id": wave_id,
+                            "lineage_id": ln["lineage_id"],
+                            "iter_index": ln["iter_index"],
+                            "parent_iter_id": ln.get("parent_iter_id"),
+                            "brief": ln["brief"],
+                            "brief_domain": ln["brief_domain"],
+                            "prompt_text": eff_params["prompt_text"],
+                            "sections": eff_params.get("sections") or {},
+                            "checkpoint": eff_params["checkpoint"],
+                            "loras": eff_params["loras"],
+                            "width": eff_params["width"],
+                            "height": eff_params["height"],
+                            "steps": eff_params["steps"],
+                            "cfg": eff_params["cfg"],
+                            "sampler": eff_params["sampler"],
+                            "scheduler": eff_params["scheduler"],
+                            "seed": eff_params["seed"],
+                            "seed_locked": ln["seed_locked"],
+                            "lock_reason": ln["lock_reason"],
+                            "inner_lr": ln["inner_lr"],
+                            "image_path": str(png_path),
+                            "thumb_path": str(thumb_path),
+                            "vlm_model": vlm.vlm_model,
+                            "needs_audit": 1 if random.random() < 0.05 else 0,
+                            "retrieval_audit": retrieval_audit,
+                            "raw_trace": raw_trace_obj,
+                            "embedding_blob": emb_blob,
+                            "embedding_model": self.settings["embed_model"] if emb_blob else "",
+                            "embedding_dim": (len(emb_blob) // 4) if emb_blob else 0,
+                        })
+                        raw_trace_obj["iter_id"] = iter_id
+                        if phase_a_call_id is not None:
+                            self.db.link_llm_call_iteration(phase_a_call_id, iter_id)
+                        save_iteration_trace(png_path, raw_trace_obj)
+                        self._upsert_live_trace(campaign_id, raw_trace_obj["trace_key"], raw_trace_obj)
 
-                    rendered_total += 1
-                    rendered_batch.append((ln, iter_id, png_path, thumb_path, raw_trace_obj))
-                    await _job_done(r_job_id, t_ren0, iter_id=iter_id, detail=f"Frame #{iter_id} ({png_path.name})")
-                    await self._set_live_state(campaign_id, wave_rendered=idx_b, rendered_total=rendered_total)
-                    await self._log_activity(campaign_id, f"Wave {wave_idx}: Rendered #{iter_id} ({idx_b}/{len(planned_batch)}) in {ren_elapsed:.1f}s", phase="phase_b_render")
-                    await self.bus.publish("iteration_rendered", {"campaign_id": campaign_id, "iter_id": iter_id, "wave_index": wave_idx})
+                        rendered_total += 1
+                        rendered_batch.append((ln, iter_id, png_path, thumb_path, raw_trace_obj, s_job_id_bound))
+                        await _job_done(r_job_id, t_ren0, iter_id=iter_id, detail=f"Frame #{iter_id} ({png_path.name})")
+                        await self._set_live_state(campaign_id, wave_rendered=idx_b, rendered_total=rendered_total)
+                        await self._log_activity(campaign_id, f"Wave {wave_idx}: Rendered #{iter_id} ({idx_b}/{len(planned_batch)}) in {ren_elapsed:.1f}s", phase="phase_b_render")
+                        await self.bus.publish("iteration_rendered", {"campaign_id": campaign_id, "iter_id": iter_id, "wave_index": wave_idx})
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as ren_exc:
+                        last_render_exc = ren_exc
+                        ren_err = f"{type(ren_exc).__name__}: {ren_exc}"
+                        self.db.update_campaign_job(
+                            r_job_id,
+                            status="failed",
+                            finished_at=utc_now_iso(),
+                            duration_sec=round(time.monotonic() - t_ren0, 2),
+                            detail="Render failed (continuing remaining lineages)",
+                            error_text=ren_err[:500],
+                        )
+                        if s_job_id_bound is not None:
+                            self.db.update_campaign_job(s_job_id_bound, status="skipped", finished_at=utc_now_iso(), detail="Skipped: Phase B render failed")
+                        if active_job_id == r_job_id:
+                            active_job_id = None
+                        await self.bus.publish("job_update", {"campaign_id": campaign_id, "job_id": r_job_id, "status": "failed"})
+                        await self._log_activity(
+                            campaign_id,
+                            f"Wave {wave_idx}: Render {idx_b}/{len(planned_batch)} ({ln['lineage_id']}) failed ({ren_err[:160]}) — continuing",
+                            phase="phase_b_render",
+                            level="warn",
+                        )
 
                 if campaign_id in self._cancelled:
                     break
+                if not rendered_batch and last_render_exc is not None:
+                    raise last_render_exc
 
                 # Unload ComfyUI VRAM ONCE before Phase C
                 t_swap_bc = time.monotonic()
@@ -2193,7 +2395,7 @@ class CampaignManager:
                 swap_count += 1
 
                 if skip_critic:
-                    for ln, iter_id, png_path, thumb_path, raw_trace_obj in rendered_batch:
+                    for ln, iter_id, png_path, thumb_path, raw_trace_obj, _s_jid in rendered_batch:
                         raw_trace_obj["phase_c_critic"] = {"skipped": True, "reason": "skip_critic_fast_prompt_test"}
                         self.db.update_iteration(iter_id, raw_trace=raw_trace_obj)
                         save_iteration_trace(png_path, raw_trace_obj)
@@ -2230,12 +2432,12 @@ class CampaignManager:
                 await self._log_activity(campaign_id, f"Wave {wave_idx}: Freed ComfyUI VRAM, loading Vision Critic {vlm_name}", phase="phase_c_load")
                 await asyncio.to_thread(vram.ensure_llm_loaded, vlm.vlm_model, True)
                 await _job_done(job_c_load, t_load_c, detail="Critic ready")
-                for crit_idx, (ln, iter_id, png_path, thumb_path, raw_trace_obj) in enumerate(rendered_batch, start=1):
+                for crit_idx, (ln, iter_id, png_path, thumb_path, raw_trace_obj, s_job_id) in enumerate(rendered_batch, start=1):
                     if campaign_id in self._cancelled:
                         break
-                    s_job_id = score_job_ids[crit_idx - 1]
                     t_crit0 = time.monotonic()
-                    await _job_start(s_job_id, f"Scoring Frame #{iter_id}")
+                    if s_job_id is not None:
+                        await _job_start(s_job_id, f"Scoring Frame #{iter_id}")
                     vlm.call_context = {
                         "campaign_id": campaign_id,
                         "wave_index": wave_idx,
@@ -2261,17 +2463,53 @@ class CampaignManager:
                     rejected = [x["rejected_delta"] for x in lin_history if x.get("rejected_delta")]
                     best_prev = max(lin_history[:-1], key=lambda x: float(x.get("effective_q", 0.0)), default=None)
 
-                    crit = await vlm.critique_and_mutate(
-                        brief=ln["brief"],
-                        current_iter=cur_rec,
-                        preview_image_path=thumb_path,
-                        catalog=catalog,
-                        inner_lr=ln["inner_lr"],
-                        seed_decision_hint="Evaluate honestly and propose next surgical refinement.",
-                        rejected_deltas=rejected,
-                        best_preview_path=best_prev.get("thumb_path") if best_prev else None,
-                        brief_constraints=brief_constraints,
-                    )
+                    try:
+                        crit = await vlm.critique_and_mutate(
+                            brief=ln["brief"],
+                            current_iter=cur_rec,
+                            preview_image_path=thumb_path,
+                            catalog=catalog,
+                            inner_lr=ln["inner_lr"],
+                            seed_decision_hint="Evaluate honestly and propose next surgical refinement.",
+                            rejected_deltas=rejected,
+                            best_preview_path=best_prev.get("thumb_path") if best_prev else None,
+                            brief_constraints=brief_constraints,
+                            phase="phase_c_critic",
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as crit_exc:
+                        crit_err = f"{type(crit_exc).__name__}: {crit_exc}"
+                        crit_call_id = getattr(crit_exc, "llm_call_id", None)
+                        crit_dur = round(time.monotonic() - t_crit0, 2)
+                        if s_job_id is not None:
+                            upd_cf: dict[str, Any] = {
+                                "status": "failed",
+                                "finished_at": utc_now_iso(),
+                                "duration_sec": crit_dur,
+                                "iter_id": iter_id,
+                                "detail": "Critique failed after retries (continuing wave)",
+                                "error_text": crit_err[:500],
+                            }
+                            if crit_call_id is not None:
+                                upd_cf["llm_call_id"] = crit_call_id
+                            self.db.update_campaign_job(s_job_id, **upd_cf)
+                            if active_job_id == s_job_id:
+                                active_job_id = None
+                            await self.bus.publish("job_update", {"campaign_id": campaign_id, "job_id": s_job_id, "status": "failed"})
+                        raw_trace_obj["phase_c_critic"] = {"error": crit_err, "llm_call_id": crit_call_id}
+                        self.db.update_iteration(iter_id, raw_trace=raw_trace_obj)
+                        save_iteration_trace(png_path, raw_trace_obj)
+                        ln["iter_index"] += 1
+                        ln["parent_iter_id"] = iter_id
+                        ln["next_plan"] = None
+                        await self._log_activity(
+                            campaign_id,
+                            f"Wave {wave_idx}: Critique #{iter_id} failed ({crit_err[:160]}) — continuing remaining frames",
+                            phase="phase_c_score",
+                            level="warn",
+                        )
+                        continue
                     phase_c_trace = crit.pop("_trace", None) or {}
                     util = compute_soft_veto_utility(
                         crit["rubric"],
@@ -2391,13 +2629,14 @@ class CampaignManager:
 
                     crit_elapsed = round(time.monotonic() - t_crit0, 2)
                     self._phase_timings[campaign_id]["phase_c"].append(crit_elapsed)
-                    await _job_done(
-                        s_job_id,
-                        t_crit0,
-                        iter_id=iter_id,
-                        llm_call_id=phase_c_trace.get("llm_call_id"),
-                        detail=f"Q={round(eff.effective_q * 100)}% ({dec.action})",
-                    )
+                    if s_job_id is not None:
+                        await _job_done(
+                            s_job_id,
+                            t_crit0,
+                            iter_id=iter_id,
+                            llm_call_id=phase_c_trace.get("llm_call_id"),
+                            detail=f"Q={round(eff.effective_q * 100)}% ({dec.action})",
+                        )
                     await self._set_live_state(campaign_id, wave_critiqued=crit_idx)
                     await self._log_activity(
                         campaign_id,
@@ -2702,14 +2941,41 @@ class CampaignManager:
                         "lineage_id": cur_rec["lineage_id"],
                         "phase": "phase_c_training_analysis",
                     }
-                    crit = await vlm.critique_and_mutate(
-                        brief=cur_rec.get("brief") or cur_rec.get("prompt_text", "")[:280],
-                        current_iter=cur_rec,
-                        preview_image_path=thumb_p,
-                        catalog=catalog,
-                        inner_lr=0.15,
-                        seed_decision_hint="Training-only archive critique: score honestly and identify LoRA/prompt strengths or defects.",
-                    )
+                    try:
+                        crit = await vlm.critique_and_mutate(
+                            brief=cur_rec.get("brief") or cur_rec.get("prompt_text", "")[:280],
+                            current_iter=cur_rec,
+                            preview_image_path=thumb_p,
+                            catalog=catalog,
+                            inner_lr=0.15,
+                            seed_decision_hint="Training-only archive critique: score honestly and identify LoRA/prompt strengths or defects.",
+                            phase="phase_c_training_analysis",
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as crit_exc:
+                        c_err = f"{type(crit_exc).__name__}: {crit_exc}"
+                        c_call_id = getattr(crit_exc, "llm_call_id", None)
+                        upd_tf: dict[str, Any] = {
+                            "status": "failed",
+                            "finished_at": utc_now_iso(),
+                            "duration_sec": round(time.monotonic() - t_c0, 2),
+                            "iter_id": iter_id,
+                            "detail": "Analysis failed after retries (continuing archive)",
+                            "error_text": c_err[:500],
+                        }
+                        if c_call_id is not None:
+                            upd_tf["llm_call_id"] = c_call_id
+                        self.db.update_campaign_job(s_jid, **upd_tf)
+                        active_job_id = None
+                        await self.bus.publish("job_update", {"campaign_id": campaign_id, "job_id": s_jid, "status": "failed"})
+                        await self._log_activity(
+                            campaign_id,
+                            f"Training Analysis: Frame #{iter_id} failed ({c_err[:160]}) — continuing",
+                            phase="phase_c_score",
+                            level="warn",
+                        )
+                        continue
                     c_trace = crit.pop("_trace", None) or {}
                     util = compute_soft_veto_utility(
                         crit["rubric"],

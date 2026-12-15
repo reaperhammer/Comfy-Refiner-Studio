@@ -832,9 +832,21 @@ export async function loadCampaignIterations(campaignId) {
   renderPromoteBar(data.campaign);
 
   const stopBtn = document.getElementById("btn-campaign-stop");
-  const isLiveCamp = Boolean(data.campaign.is_live) || ["running", "paused"].includes(data.campaign.status);
+  const pauseBtn = document.getElementById("btn-campaign-pause");
+  const resumeBtn = document.getElementById("btn-campaign-resume");
+  const isLiveCamp = Boolean(data.campaign.is_live);
+  const canResumeDead = !isLiveCamp && data.campaign.mode !== "training_import" && currentIterations.length < Number(data.campaign.target_images || 0);
   if (stopBtn) {
     stopBtn.disabled = !["running", "paused", "queued"].includes(data.campaign.status) && !data.campaign.is_live;
+  }
+  if (pauseBtn) {
+    pauseBtn.disabled = !isLiveCamp || data.campaign.status === "paused";
+  }
+  if (resumeBtn) {
+    resumeBtn.disabled = !( (isLiveCamp && data.campaign.status === "paused") || canResumeDead );
+    resumeBtn.title = canResumeDead
+      ? `Restart this campaign from its last saved state (${currentIterations.length}/${data.campaign.target_images} rendered)`
+      : "Resume a paused campaign";
   }
   const nudgeBtn = document.getElementById("btn-send-nudge");
   const steerBtn = document.getElementById("btn-steer-continue");
@@ -1615,16 +1627,35 @@ export async function initStudioView() {
 
   document.getElementById("btn-campaign-pause").addEventListener("click", async () => {
     if (!activeCampaignId) return;
-    await apiJson(`/api/campaigns/${activeCampaignId}/pause`, { method: "POST" });
-    showToast(`Paused campaign #${activeCampaignId}.`);
-    await refreshStudioView();
+    try {
+      await apiJson(`/api/campaigns/${activeCampaignId}/pause`, { method: "POST" });
+      showToast(`Paused campaign #${activeCampaignId}.`);
+      await refreshStudioView();
+      await refreshLiveStatus();
+    } catch (err) {
+      showToast(`Pause failed: ${err.message}`, 4500);
+    }
   });
 
   document.getElementById("btn-campaign-resume").addEventListener("click", async () => {
     if (!activeCampaignId) return;
-    await apiJson(`/api/campaigns/${activeCampaignId}/resume`, { method: "POST" });
-    showToast(`Resumed campaign #${activeCampaignId}.`);
-    await refreshStudioView();
+    try {
+      const res = await apiJson(`/api/campaigns/${activeCampaignId}/resume`, { method: "POST" });
+      if (res.action === "restarted") {
+        showToast(
+          `Resumed campaign #${activeCampaignId} from Wave ${res.wave_index} (${res.rendered_count}/${res.target_images} rendered).`,
+          5000
+        );
+      } else if (res.action === "already_running") {
+        showToast(`Campaign #${activeCampaignId} is already running live.`);
+      } else {
+        showToast(`Resumed campaign #${activeCampaignId}.`);
+      }
+      await refreshStudioView();
+      await refreshLiveStatus();
+    } catch (err) {
+      showToast(`Resume failed: ${err.message}`, 5000);
+    }
   });
 
   document.getElementById("btn-send-nudge").addEventListener("click", async () => {

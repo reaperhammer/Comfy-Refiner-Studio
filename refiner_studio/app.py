@@ -1297,13 +1297,26 @@ def create_app(
 
     @app.post("/api/campaigns/{campaign_id}/pause")
     async def api_pause_campaign(campaign_id: int) -> dict[str, Any]:
-        manager.pause_campaign(campaign_id)
-        return {"status": "paused", "campaign_id": campaign_id}
+        if not db.get_campaign(campaign_id):
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        try:
+            return manager.pause_campaign(campaign_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
 
     @app.post("/api/campaigns/{campaign_id}/resume")
     async def api_resume_campaign(campaign_id: int) -> dict[str, Any]:
-        manager.resume_campaign(campaign_id)
-        return {"status": "running", "campaign_id": campaign_id}
+        if not db.get_campaign(campaign_id):
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        try:
+            res = manager.resume_campaign(campaign_id)
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/campaigns/{campaign_id}/cancel")
     async def api_cancel_campaign(campaign_id: int) -> dict[str, Any]:
@@ -1738,6 +1751,7 @@ def create_app(
                     catalog=cat,
                     inner_lr=0.2,
                     seed_decision_hint="Independent reliability re-score only.",
+                    phase="phase_c_critic",
                 )
                 u = compute_soft_veto_utility(res["rubric"], a=a_norm, taus=taus, gamma=hp["veto_gamma"], beta_veto=hp["veto_softmin_beta"]).u_vlm
                 vals.append(u)

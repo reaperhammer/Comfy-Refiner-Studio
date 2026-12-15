@@ -29,17 +29,152 @@ def _encode_image_data_url(image_path: Path | str) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def _extract_json_object(text: str) -> dict[str, Any]:
-    """Robustly parse JSON from local LLM responses (stripping reasoning/code fences if present)."""
+def _repair_json_syntax(raw: str) -> tuple[str, list[str]]:
+    """Deterministically repair minor structural JSON syntax glitches (missing/mismatched braces, trailing commas).
+
+    Does NOT close unterminated strings (truncated mid-value output must still trigger SLM retry).
+    """
+    repairs: list[str] = []
+    out: list[str] = []
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(raw)
+    i = 0
+
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "{":
+            stack.append("}")
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            stack.append("]")
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == ",":
+            # Skip trailing comma immediately before '}' or ']'
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j < n and raw[j] in "}]":
+                if "removed_trailing_comma" not in repairs:
+                    repairs.append("removed_trailing_comma")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch in "}]":
+            if not stack:
+                if "dropped_extra_closing_delimiter" not in repairs:
+                    repairs.append("dropped_extra_closing_delimiter")
+                i += 1
+                continue
+            expected = stack.pop()
+            if ch != expected:
+                repairs.append(f"fixed_mismatched_delimiter:{ch}->{expected}")
+            out.append(expected)
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    if not in_str and stack:
+        suffix = "".join(reversed(stack))
+        out.append(suffix)
+        repairs.append(f"auto_closed_delimiters:{suffix}")
+
+    return "".join(out), repairs
+
+
+def _extract_json_object_with_repairs(text: str) -> tuple[dict[str, Any], list[str]]:
+    """Robustly parse JSON from local LLM responses with deterministic structural syntax repair."""
     cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    fence = re.search(r"```(?:json)?\s*(\{.*)\s*```", cleaned, flags=re.DOTALL)
     if fence:
-        cleaned = fence.group(1)
+        cleaned = fence.group(1).strip()
+    else:
+        # Handle unclosed leading markdown fence (e.g. ```json\n{...)
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE).strip()
+
     start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        cleaned = cleaned[start : end + 1]
-    return json.loads(cleaned)
+    if start == -1:
+        # Let json.loads raise a standard JSONDecodeError
+        obj = json.loads(cleaned)
+        if not isinstance(obj, dict):
+            raise json.JSONDecodeError("Expected top-level JSON object", cleaned, 0)
+        return obj, []
+
+    sliced_from_start = cleaned[start:]
+    end = sliced_from_start.rfind("}")
+    candidate = sliced_from_start[: end + 1] if end > 0 else sliced_from_start
+
+    # 1. Strict parse first
+    try:
+        obj = json.loads(candidate)
+        if isinstance(obj, dict):
+            return obj, []
+    except json.JSONDecodeError as orig_exc:
+        first_exc: json.JSONDecodeError | None = orig_exc
+    else:
+        first_exc = json.JSONDecodeError("Expected top-level JSON object", candidate, 0)
+
+    # 2. Try raw_decode (strips trailing commentary or stray extra braces after a complete object)
+    try:
+        dec_obj, dec_end = json.JSONDecoder().raw_decode(sliced_from_start)
+        if isinstance(dec_obj, dict) and dec_end > 0:
+            return dec_obj, ["json_repaired:stripped_trailing_text"]
+    except json.JSONDecodeError:
+        pass
+
+    # 3. Deterministic structural repair (missing trailing '}', mismatched ']' vs '}', trailing commas)
+    for attempt_src in (sliced_from_start, candidate):
+        repaired, repairs = _repair_json_syntax(attempt_src)
+        if not repairs:
+            continue
+        try:
+            obj = json.loads(repaired)
+            if isinstance(obj, dict):
+                return obj, [f"json_repaired:{r}" for r in repairs]
+        except json.JSONDecodeError:
+            try:
+                dec_obj, dec_end = json.JSONDecoder().raw_decode(repaired)
+                if isinstance(dec_obj, dict) and dec_end > 0:
+                    return dec_obj, [f"json_repaired:{r}" for r in repairs] + ["json_repaired:stripped_trailing_text"]
+            except json.JSONDecodeError:
+                pass
+
+    assert first_exc is not None
+    raise first_exc
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    """Robustly parse JSON from local LLM responses (stripping reasoning/code fences & repairing minor syntax glitches)."""
+    parsed, _ = _extract_json_object_with_repairs(text)
+    return parsed
 
 
 def _sanitize_user_content(user_content: list[dict[str, Any]] | str) -> Any:
@@ -133,6 +268,43 @@ def _format_constraints_block(brief_constraints: dict[str, Any] | None, *, criti
             lines.append("  FLEXIBLE / AUTO FIELDS (i=1-4 — creative freedom allowed):")
             lines.extend(f"    {x}" for x in flex)
     return "\n".join(lines)
+
+
+_NON_SECTION_PLAN_KEYS = frozenset({
+    "loras",
+    "width",
+    "height",
+    "steps",
+    "sampler",
+    "scheduler",
+    "rationale",
+    "mutation_reason",
+    "prompt_text",
+})
+
+
+def _hoist_misnested_plan_fields(
+    container: dict[str, Any],
+    sections: dict[str, Any],
+    warnings: list[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Rescue plan fields (loras, width, height, steps, etc.) if the SLM forgot to close `sections` before them."""
+    if not isinstance(sections, dict):
+        return container, {}
+    out_container = dict(container or {})
+    clean_sections: dict[str, Any] = {}
+    hoisted: list[str] = []
+    for raw_k, raw_v in sections.items():
+        ck = _clean_section_key(raw_k)
+        if ck in _NON_SECTION_PLAN_KEYS:
+            if ck not in out_container or out_container.get(ck) in (None, "", {}):
+                out_container[ck] = raw_v
+            hoisted.append(ck)
+        else:
+            clean_sections[raw_k] = raw_v
+    if hoisted:
+        warnings.append(f"hoisted_misnested_keys_from_sections:{','.join(hoisted)}")
+    return out_container, clean_sections
 
 
 def format_sections_to_prompt(sections: dict[str, str]) -> str:
@@ -299,15 +471,59 @@ class VLMClient:
             )
         except (json.JSONDecodeError, RuntimeError) as exc:
             first_trace = getattr(exc, "raw_trace", None) or {}
+            finish_reason = str(first_trace.get("finish_reason") or "")
+            raw_content = str(first_trace.get("raw_content") or "").strip()
             is_retryable = (
                 isinstance(exc, json.JSONDecodeError)
-                or first_trace.get("finish_reason") == "length"
+                or finish_reason == "length"
                 or "returned empty content" in str(exc)
             )
-            if not (retry_on_truncation and is_retryable and reasoning_budget != 0):
+            if not (retry_on_truncation and is_retryable):
                 raise
+
+            # Path A: If we got a non-truncated malformed JSON payload, ask the SLM directly to fix ONLY the JSON syntax.
+            if isinstance(exc, json.JSONDecodeError) and raw_content and finish_reason != "length":
+                repair_sys = (
+                    "You are a strict JSON syntax repair utility. Output ONLY the single repaired, syntactically valid JSON object. "
+                    "Preserve all existing keys, values, prompts, and numbers verbatim. Fix missing braces, brackets, commas, or unescaped quotes. "
+                    "No markdown fences, no commentary."
+                )
+                repair_user = (
+                    f"The previous response failed JSON parsing with: {exc}\n\n"
+                    f"Repair this malformed JSON and return ONLY the valid JSON object:\n{raw_content}"
+                )
+                try:
+                    repaired_parsed, repair_trace = await self._chat_json_with_trace_once(
+                        system_prompt=repair_sys,
+                        user_content=repair_user,
+                        model_override=model_override,
+                        temperature=0.0,
+                        max_tokens=max(int(max_tokens), 10240),
+                        timeout_sec=timeout_sec,
+                        phase=phase,
+                        reasoning_budget=0,
+                    )
+                    repair_trace.setdefault("parse_warnings", []).append("repaired_via_slm_json_fix")
+                    return repaired_parsed, repair_trace
+                except (json.JSONDecodeError, RuntimeError):
+                    pass
+
+            # Path B: Full regeneration retry with reasoning_budget=0 (handles length truncation, empty content, or failed syntax repair).
+            if reasoning_budget == 0 and finish_reason == "length":
+                raise
+            if finish_reason == "length" or "returned empty content" in str(exc):
+                retry_hint = (
+                    "\nCRITICAL: Your previous reply hit the length limit or returned empty content. "
+                    "Skip lengthy thinking and emit ONLY the complete valid JSON object immediately."
+                )
+            else:
+                retry_hint = (
+                    f"\nCRITICAL: Your previous reply had invalid JSON ({exc}). "
+                    "Double-check all closing braces `}`, brackets `]`, commas, and escaped quotes, "
+                    "and emit ONLY one complete valid JSON object with zero markdown fences or extra text."
+                )
             parsed, retry_trace = await self._chat_json_with_trace_once(
-                system_prompt=system_prompt + "\nCRITICAL: Your previous reply hit the length limit. Skip lengthy thinking and emit ONLY the complete valid JSON object immediately.",
+                system_prompt=system_prompt + retry_hint,
                 user_content=user_content,
                 model_override=model_override,
                 temperature=min(float(temperature), 0.25),
@@ -412,8 +628,9 @@ class VLMClient:
                 if not content:
                     if reasoning and "{" in reasoning and "}" in reasoning:
                         try:
-                            parsed = _extract_json_object(reasoning)
+                            parsed, repair_warns = _extract_json_object_with_repairs(reasoning)
                             trace["parse_warnings"].append("extracted_json_from_reasoning_fallback")
+                            trace["parse_warnings"].extend(repair_warns)
                             trace["parsed_json"] = parsed
                             return parsed, trace
                         except Exception:
@@ -425,7 +642,9 @@ class VLMClient:
                     trace["error"] = err_msg
                     raise RuntimeError(err_msg)
 
-                parsed = _extract_json_object(content)
+                parsed, repair_warns = _extract_json_object_with_repairs(content)
+                if repair_warns:
+                    trace["parse_warnings"].extend(repair_warns)
                 trace["parsed_json"] = parsed
                 return parsed, trace
         except Exception as exc:
@@ -498,6 +717,7 @@ class VLMClient:
         variation_hint: str = "",
         reference_image_path: str | None = None,
         brief_constraints: dict[str, Any] | None = None,
+        phase: str | None = None,
     ) -> dict[str, Any]:
         """Draft a fresh 9-section Krea 2 prompt + validated LoRA stack & resolution preset."""
         skill_info = self.describe_skill_injection(brief_domain)
@@ -582,15 +802,16 @@ class VLMClient:
             content = user_text
             target_model = self.planner_model
 
+        eff_phase = phase or str(self.call_context.get("phase") or "") or "phase_a_planner"
         parsed, llm_trace = await self._chat_json_with_trace(
             sys_prompt,
             content,
             model_override=target_model,
             temperature=0.72,
-            phase="phase_a_planner",
+            phase=eff_phase,
             retry_on_truncation=True,
         )
-        sections = parsed.get("sections") or {}
+        parsed, sections = _hoist_misnested_plan_fields(parsed, parsed.get("sections") or {}, llm_trace["parse_warnings"])
         prompt_text = parsed.get("prompt_text") or format_sections_to_prompt(sections)
         if not parsed.get("prompt_text") and not sections:
             llm_trace["parse_warnings"].append("empty_sections_and_prompt_text")
@@ -605,7 +826,7 @@ class VLMClient:
             "scheduler": str(parsed.get("scheduler", "simple")),
             "rationale": str(parsed.get("rationale", "")),
             "_trace": {
-                "phase": "phase_a_planner",
+                "phase": eff_phase,
                 "skill_injection": {
                     "skill_dir": skill_info["skill_dir"],
                     "brief_domain": skill_info["brief_domain"],
@@ -634,6 +855,7 @@ class VLMClient:
         change_sections: list[str] | None = None,
         inject_loras: dict[str, float] | None = None,
         brief_constraints: dict[str, Any] | None = None,
+        phase: str | None = None,
     ) -> dict[str, Any]:
         """Inspect rendered image on 7 split rubric axes (Prompt Fit vs Aesthetic) and propose bounded surgical mutation."""
         lora_menu = self._format_compact_lora_menu(catalog.get("loras") or [], max_items=24)
@@ -715,12 +937,13 @@ class VLMClient:
             content = text_prompt
             target_model = self.planner_model
 
+        eff_phase = phase or str(self.call_context.get("phase") or "") or "phase_c_critic"
         parsed, llm_trace = await self._chat_json_with_trace(
             sys_prompt,
             content,
             model_override=target_model,
             temperature=0.35,
-            phase="phase_c_critic",
+            phase=eff_phase,
             retry_on_truncation=True,
         )
         raw_tags = parsed.get("detected_tags") or []
@@ -729,9 +952,10 @@ class VLMClient:
         if dropped_tags:
             llm_trace["parse_warnings"].append(f"dropped_unknown_tags:{','.join(map(str, dropped_tags))}")
         mut = parsed.get("next_mutation") or {}
+        raw_mut_sec = mut.get("sections") if isinstance(mut.get("sections"), dict) else {}
+        mut, raw_mut_sec = _hoist_misnested_plan_fields(mut, raw_mut_sec, llm_trace["parse_warnings"])
         # Always MERGE partial mutation sections onto current_iter sections so omitted sections (especially == subject ==) are NEVER wiped!
         base_sec = {_clean_section_key(k): str(v or "").strip() for k, v in (current_iter.get("sections") or {}).items() if _clean_section_key(k)}
-        raw_mut_sec = mut.get("sections") if isinstance(mut.get("sections"), dict) else {}
         sec = dict(base_sec)
         for raw_k, raw_v in raw_mut_sec.items():
             ck = _clean_section_key(raw_k)
@@ -757,7 +981,7 @@ class VLMClient:
                 "mutation_reason": str(mut.get("mutation_reason", "")),
             },
             "_trace": {
-                "phase": "phase_c_critic",
+                "phase": eff_phase,
                 "dropped_tags": dropped_tags,
                 **llm_trace,
             },
