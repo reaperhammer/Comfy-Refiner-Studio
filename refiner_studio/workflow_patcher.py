@@ -305,12 +305,14 @@ def patch_and_validate_workflow(
         warnings.append(f"{label}_fallback_to_default: {norm} -> {pool[0]}")
         return pool[0]
 
-    # --- Tier 3: Checkpoint, CLIP, VAE & CFG hard guardrails ---
+    # --- Tier 3: Checkpoint / UNET, CLIP, VAE & CFG hard guardrails ---
+    ckpt_node = graph.get(NODE_CKPT) or {}
+    ckpt_field = "unet_name" if ckpt_node.get("class_type") == "UNETLoader" else "ckpt_name"
     cur_ckpt = normalize_comfy_path(
         params.get("checkpoint")
-        or (graph.get(NODE_CKPT, {}).get("inputs", {}) or {}).get("ckpt_name", "")
+        or (ckpt_node.get("inputs", {}) or {}).get(ckpt_field, "")
     )
-    if valid_ckpts and cur_ckpt not in valid_ckpts:
+    if valid_ckpts and ckpt_field == "ckpt_name" and cur_ckpt not in valid_ckpts:
         hit = process.extractOne(cur_ckpt, valid_ckpts, scorer=fuzz.WRatio)
         if hit and hit[1] >= 75.0:
             warnings.append(f"checkpoint_resolved: {cur_ckpt} -> {hit[0]}")
@@ -319,14 +321,17 @@ def patch_and_validate_workflow(
             warnings.append(f"checkpoint_fallback_to_default: {cur_ckpt} -> {valid_ckpts[0]}")
             cur_ckpt = valid_ckpts[0]
     if NODE_CKPT in graph and cur_ckpt:
-        graph[NODE_CKPT]["inputs"]["ckpt_name"] = cur_ckpt
+        graph[NODE_CKPT]["inputs"][ckpt_field] = cur_ckpt
 
-    # Auto-resolve CLIP & VAE against live ComfyUI /object_info so different subfolder names work out of the box
+    # Auto-resolve CLIP & VAE against live ComfyUI /object_info so different subfolder/variant names work out of the box
     if NODE_CLIP in graph and valid_clips:
         cur_clip = str((graph[NODE_CLIP].get("inputs") or {}).get("clip_name") or "")
         if cur_clip:
             graph[NODE_CLIP]["inputs"]["clip_name"] = _resolve_model_asset(
-                cur_clip, valid_clips, "clip", ("krea", "qwen3", "qwen")
+                cur_clip,
+                valid_clips,
+                "clip",
+                ("krea", "qwen3vl", "qwen3_vl", "qwen3-vl", "qwen3", "qwen"),
             )
     if NODE_VAE in graph and valid_vaes:
         cur_vae = str((graph[NODE_VAE].get("inputs") or {}).get("vae_name") or "")

@@ -2811,6 +2811,22 @@ class TestRefinerEngine(unittest.TestCase):
         self.assertTrue(any(w.startswith("clip_resolved:") for w in warns))
         self.assertTrue(any(w.startswith("vae_resolved:") for w in warns))
 
+        # Official qwen3vl_4b_fp8_scaled preferred over non-VL qwen3_4b when Heretic encoder is absent
+        patched_off, _, _ = patch_and_validate_workflow(
+            raw_wf,
+            {"prompt_text": "== subject ==\nPortrait", "seed": 777, "loras": {}},
+            catalog={
+                "checkpoints": ["krea2TurboOfficialComfy_krea2TurboMxfp8.safetensors"],
+                "clips": ["qwen3_4b.safetensors", "qwen3vl_4b_fp8_scaled.safetensors"],
+                "vaes": ["qwen_image_vae.safetensors"],
+                "samplers": ["euler"],
+                "schedulers": ["simple"],
+                "all_live_loras": [],
+                "loras": [],
+            },
+        )
+        self.assertEqual(patched_off[NODE_CLIP]["inputs"]["clip_name"], "qwen3vl_4b_fp8_scaled.safetensors")
+
         # Backwards compatibility when a legacy workflow DOES contain NODE_SEED ("156")
         legacy_wf = json.loads(json.dumps(raw_wf))
         legacy_wf[NODE_SEED] = {"inputs": {"seed": 1}, "class_type": "SeedNode"}

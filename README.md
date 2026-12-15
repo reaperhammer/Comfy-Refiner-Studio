@@ -25,9 +25,9 @@ Local, uncensored tooling for **ComfyUI** (Windows or WSL2) and standalone **`ll
 - **ComfyUI** (Windows or WSL2/Linux) reachable at `http://127.0.0.1:8188` (or set `COMFY_URL` in `.env` / Settings).
 - **Required ComfyUI Custom Node (only 1):** Install **[rgthree-comfy](https://github.com/rgthree/rgthree-comfy)** for `Power Lora Loader (rgthree)` (used by the bundled Krea 2 workflow). No `SeedNode` or other custom nodes are required.
 - **Krea 2 Models in ComfyUI:**
-  - Checkpoint: Krea 2 Turbo (e.g., `Krea2/krea2TurboOfficialComfy_krea2TurboMxfp8.safetensors`)
-  - Text Encoder / CLIP (`type: krea2`): Qwen3-VL 4B Instruct / Heretic (auto-resolved from ComfyUI `/object_info` even if stored in a different subfolder)
-  - VAE: `Qwen_Image-VAE.safetensors` (auto-resolved from ComfyUI `/object_info`)
+  - **Checkpoint:** Krea 2 Turbo (e.g., `Krea2/krea2TurboOfficialComfy_krea2TurboMxfp8.safetensors` in `models/checkpoints/`). The bundled workflow uses `CheckpointLoaderSimple`; if you use a split Krea 2 diffusion model (`models/diffusion_models/`), swap node `"27"` in `workflows/krea2_turbo_api.json` to `UNETLoader` (`unet_name`).
+  - **Text Encoder / CLIP (`type: krea2`):** Any Krea 2-compatible **Qwen3-VL 4B** encoder works — e.g., the official `qwen3vl_4b_fp8_scaled.safetensors` / `bf16`, or an uncensored Heretic build like `qwen3VLInstruct4bHeretic_int8Convrot.safetensors`. Auto-resolved from ComfyUI `/object_info` even if your filename or subfolder differs.
+  - **VAE:** `Qwen_Image-VAE.safetensors` (auto-resolved from ComfyUI `/object_info`).
 - **Bundled Workflow (`workflows/krea2_turbo_api.json`):** Ready out of the box and pre-wired to `workflow_patcher.py`. If you customize the graph (e.g., adding an upscaler downstream of `VAEDecode`), preserve the core node IDs (`2` = `KSampler`, `4` = `VAELoader`, `6` = `CLIPTextEncode`, `13` = `CLIPLoader`, `27` = `CheckpointLoaderSimple`, `182`/`34`/`152` = chained `Power Lora Loader (rgthree)`, `284` = `EmptyLatentImage`, `145` = `SaveImage`).
 - **Local `llama.cpp` (`llama-server`):** A modern GPU build (`llama-server.exe` / `llama-server`, CUDA/Vulkan/ROCm — auto-discovered from `LLAMA_SERVER_EXE`, LM Studio's backend cache, or system `PATH`) plus your local GGUF Planner/Vision Critic + matching `mmproj*.gguf`. Optional flags (`--fit-target`, `--reasoning-budget`, `--no-mmproj-offload`) are automatically skipped if your `llama-server` build doesn't support them.
 
